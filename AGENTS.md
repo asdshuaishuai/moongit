@@ -1,7 +1,9 @@
 # AGENTS.md — Cambium 工作区指南
 
-Cambium Engine：基于 git 历史的本地项目群进度引擎（跨平台核心，**AI 无关**）。**100% 仓颉实现，零第三方依赖**（JSON/SHA-256/Markdown 渲染全部自研）。
-外部依赖只有系统 `git`（AI 调用走 curl 的时代已随 `src/ai` 一起结束）。本仓库是引擎；各平台 UI 层在 Canopy 仓库（macOS 客户端 Canopy.app 已实现：菜单栏常驻 + 主面板）。
+Cambium Engine：基于 git 历史的本地项目群进度引擎（跨平台核心，**AI 无关**）。**引擎内核 100% 仓颉实现，零第三方库依赖**（JSON/SHA-256/Markdown 渲染全部自研）。
+外部依赖只有系统 `git`（AI 调用走 curl 的时代已随 `src/ai` 一起结束）。发行包另随附一个**独立进程**的 OpenCodeReview 委托 sidecar
+（Apache-2.0，构建期从固定 submodule 编译，只服务 `cambium dendro delegate`，不链接进引擎、不调用 LLM；见「OCR 委托 sidecar」节）。
+本仓库是引擎；各平台 UI 层在 Canopy 仓库（macOS 客户端 Canopy.app 已实现：菜单栏常驻 + 主面板）。
 
 > 🔴 **改名时的硬边界：改名字，不改身份。** 引擎的名字改过两次：deepGit → moonGit（2026-10-03），
 > moonGit → **Cambium**（2026-11-26 品牌升级：Cambium 引擎 / Canopy 客户端 / Dendro 置信度 / Sylva 整体）。但下列字面量**必须保持原样**，它们是既有数据与既有外部契约，不是显示名：
@@ -41,8 +43,10 @@ export SDKROOT="$HOME/.local/share/sdks/MacOSX.minimal/latest"  # macOS 26/27+ �
 
 cd engine
 cjpm build          # 构建 → target/release/bin/main
-cjpm test           # 725 项测试（graph 156 / kernel 258 / flow 95 / util 101 / cli 115）
-                    # Linux 上恰好 3 条环境性红（722/725），见不变量 148
+                    # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
+                    # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
+cjpm test           # 787 项测试（graph 82 / kernel 261 / flow 95 / util 101 / cli 131 / dendro 117）
+                    # Linux 上恰好 3 条环境性红（784/787），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -211,6 +215,29 @@ util → (kernel | graph) → flow → cli
   而 `ai` 包早已不存在（不变量 4 已随之改写为 AI 无关边界）——
   依赖图是 agent 给新代码落位的依据，画着不存在的中间层会把编排代码放错包。
   **新增「调 AI 做编排」的代码一律进 `flow/`**（引擎侧不再有 AI 层可放）。
+
+### OCR 委托 sidecar（构建期嵌入，运行时独立进程）
+
+只有一条能力出口：`cambium dendro delegate preview|rule`。它是 OpenCodeReview 官方
+delegate 模式的薄适配，**不重实现**文件筛选/规则解析，也**不调用 LLM、不读 API key**；
+`review` / `scan` 一律拒绝。
+
+- **固定来源**：`third_party/open-code-review` submodule 钉在
+  `22cfc246eec3436e19716c3f2af8a3d7a4bbbf38`；不要在构建时拉「最新版」。
+- **构建**：根目录 `build.cj` 的 post-build 用 Go 1.26.11、`CGO_ENABLED=0` 编译
+  `target/release/bin/opencodereview`，复制 Apache-2.0 LICENSE 与两份 NOTICE，并跑
+  `opencodereview version` 自检；任何一步失败都中止构建。
+  `cjpm build --skip-script` 会跳过该钩子——**发行脚本必须自己校验 sidecar 存在**。
+- **发现顺序**（`src/cli/cli.cj`）：`CAMBIUM_OCR_BIN` → 引擎同目录可见名 →
+  同目录隐藏名 → `OCR_SIDECAR_MISSING`。**永不回退 PATH**，也不提示用户另装 OCR。
+- **发行**：`install.sh` 装 `$PREFIX/.opencodereview`；`package-release.sh` 放
+  `bin/opencodereview`；Canopy 的 deb 放 `/opt/canopy/engine/opencodereview`。
+  三处启动器都注入绝对 `CAMBIUM_OCR_BIN`，避免 PATH 上另一份顶替。
+- **许可证**：分发二进制必须随附 `opencodereview-LICENSE.txt` 与
+  `opencodereview-{viewer,provider}-icons-NOTICE.txt`；缺了发行脚本直接失败。
+- **边界**：sidecar 不进入引擎依赖图，不参与进度/图谱/MCP/默认命令；新增能力若需要
+  OCR 的其它模式，先讨论是否仍符合「只用 delegate」这条口径。
+
 ## 编码约定（仓颉特有，踩过的坑）
 
 - **多行字符串必须以换行开头**：`"""` 后紧跟内容会报 `must start with newline character`。
@@ -278,6 +305,8 @@ util → (kernel | graph) → flow → cli
    叙述/文档生成走确定性规则引擎（`kernel/narrative.cj`）；LLM 增强由上层客户端
    （Canopy）基于 `/api/context` 自行完成。引擎侧不存在 `aiChatJson`/`aiError`
    这类符号——AI 内容缺失或失败时，进度库与日志照常写，绝不因 AI 内容缺席而失败。
+   `dendro delegate` 同样不破例：它只调用 OpenCodeReview 的 delegate 模式（不调用 LLM、
+   不读 API key），review/scan 模式在适配层就被拒绝。
 
 5. **钩子必须后台异步且永不非零退出**：`post-commit` 与 `post-merge` 共用同一套托管块
    （`(cambium track --quiet --source hook >/dev/null 2>&1 &)`），可重复安装/卸载而不破坏用户已有钩子内容。
@@ -3132,7 +3161,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 3 条环境性红用例**（夹具依赖 macOS / bash 的行为，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 722/725。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 784/787。明细与处置见不变量 148。
 - **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
   卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
   验收前不要并行跑两套；单独重跑即绿。预检本身的这个薄弱点记在 `docs/ROADMAP.md`。
@@ -3397,7 +3426,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 三条红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **722/725、红的恰好是这 3 条**——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **784/787、红的恰好是这 3 条**——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。

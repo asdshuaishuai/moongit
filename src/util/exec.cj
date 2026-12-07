@@ -107,8 +107,12 @@ public func execCapture(
     // 远端，而报出来的只有 git 自己的 "Permission denied"（真实原因是代理没生效），
     // 排查方向被完全引错。
     let guardEnv = HashMap<String, String>()
+    // ⚠️ OCR_HOME：捆绑的 OpenCodeReview sidecar（dendro delegate）用它定位自己的
+    // 配置/会话目录（默认 ~/.opencodereview）。Canopy 打包态会显式指向应用数据目录；
+    // 不透传的话 sidecar 会去读用户家目录里另一份 OCR 的状态——review spec 的规则
+    // 来源就与调用方以为的不是同一份。
     for (key in ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SHELL", "LANG", "LC_ALL", "TERM",
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK", "OCR_HOME",
         "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY"]) {
         match (getVariable(key)) {

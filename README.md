@@ -2,6 +2,9 @@
 
 **基于 git 历史的本地项目群进度引擎（跨平台核心，AI 无关）。**
 
+> 仓颉内核零第三方库依赖；发行包另带一个**独立进程**的 OpenCodeReview 委托 sidecar
+> （只在 `cambium dendro delegate` 下调用，见「委托式代码审查」），不链接进引擎、不调用 LLM。
+
 AI 开发时代，最容易丢失的不是代码，而是**进度和文档**——人和 AI 都会忘记「这个分支做到哪了」「README 是否还准」。
 Cambium Engine 用 git 自己的历史回答这两个问题：
 
@@ -87,6 +90,7 @@ Cambium Engine 用 git 自己的历史回答这两个问题：
 | **工具清单** | `cambium tools --json`（MCP：`tools/list`） | agent 可执行操作的结构化清单（CLI 侧 18 项 / MCP 侧 23 项：读上下文/文档/日志，跑更新，git 操作，里程碑，代码图谱） |
 | **工具执行** | 对应的 CLI 子命令 | agent 决定调用，引擎照常执行并返回结果 |
 | **代码图谱** | `cambium graph <overview\|tree\|symbol\|impact\|arch\|confidence>`（MCP：`codegraph_*` 六工具） | 符号索引 / 关系树 / 影响面 / 技术架构图 / 代码置信度（详见下节） |
+| **委托式审查事实** | `cambium dendro delegate preview\|rule` | 透传 OpenCodeReview 标准 delegate 协议：可审查文件清单、规则解析；**不调用 LLM**，review/scan 被拒绝（详见下文） |
 
 ## CodeGraph — 代码图谱与架构图（AI 原生能力）
 
@@ -289,6 +293,34 @@ cambium skill install            # 安装到 ~/.zcode/skills/cambium/SKILL.md（
 **这段代码可信吗** / 提交前补丁体检三层 / 架构图）、红线、旧名别名对照。frontmatter 带引擎 `version`。
 配方行不教旧名别名（`testSkillRecipesDoNotTeachDeprecatedAliases`）。
 
+### 委托式代码审查（OpenCodeReview sidecar）
+
+`cambium dendro delegate preview|rule` 是 **OpenCodeReview 标准 delegate 协议的薄适配**——
+文件筛选、排除规则、规则解析全部沿用上游，不重实现。固定只走 delegate 模式：
+**不调用 LLM、不读 API key**；`review` / `scan` 等其它 OCR 模式明确拒绝。
+sidecar 的 stdout / stderr / 退出码原样透传；Cambium 全局 `--json` 在未显式指定
+`--format` 时补成 `--format json`，显式 `--format text` 保留。
+
+sidecar 发现顺序（`src/cli/cli.cj` 的 `resolveOcrSidecar`）：
+
+1. `CAMBIUM_OCR_BIN`（显式覆盖；指了但不存在 = 明确报错，**不回退**）
+2. 真实引擎二进制同目录的 `opencodereview[.exe]`
+3. 同目录隐藏名 `.opencodereview[.exe]`（`scripts/install.sh` 的安装形态）
+4. 都没有 → `OCR_SIDECAR_MISSING`（提示重装/重建），**绝不回退 PATH**
+
+**构建期嵌入**：根目录 `build.cj` 的 `post-build` 从固定 commit
+（`third_party/open-code-review` = `22cfc246eec3436e19716c3f2af8a3d7a4bbbf38`）用
+Go 1.26.11、`CGO_ENABLED=0` 构建 `target/release/bin/opencodereview`，同时复制
+Apache-2.0 LICENSE 与两份 NOTICE。`cjpm build --skip-script` 会跳过该钩子，
+所以发行脚本会校验 sidecar 与许可证文件，缺失即失败（不会产出「看起来完整」的包）。
+sidecar 约 62 MB；它是独立进程，不链接进引擎，内核仍是「Cangjie + 系统 git」的依赖面。
+
+**发行形态**：`install.sh` 装成 `$PREFIX/.opencodereview`（启动器注入绝对
+`CAMBIUM_OCR_BIN`）；`package-release.sh` 放 `bin/opencodereview`；
+Canopy 的 `package-device.sh` 放 `/opt/canopy/engine/opencodereview`
+（同样由启动器注入）。Windows 命名预留 `.exe`，本轮不扩建 Windows 发行链。
+发行包必须随附 `opencodereview-LICENSE.txt` 与 `opencodereview-*-NOTICE.txt`。
+
 ### 代码索引（agent 快速定位代码）
 
 ```sh
@@ -378,11 +410,15 @@ prompt 组装、工具调用循环、答案渲染——与 deepDesign 之于 moo
 | **Windows** (x86_64) | 🧭 路线内 | 仓颉官方支持 Windows 目标；`cjpm.toml` 的 link-option 为 darwin 专属，移植时需按平台调整 |
 | **鸿蒙 PC** | 🧭 路线内 | 仓颉是鸿蒙生态一等语言；走仓颉鸿蒙工具链编译，客户端层见 clients 仓库 |
 
-> 引擎零第三方依赖（JSON / SHA-256 / Markdown 渲染全部自研），外部依赖只有系统 `git`——这是多平台移植成本低的关键。
+> 引擎**仓颉内核**零第三方库依赖（JSON / SHA-256 / Markdown 渲染全部自研），外部依赖只有系统 `git`——
+> 这是多平台移植成本低的关键。发行包另带独立进程的 OCR 委托 sidecar（见「委托式代码审查」），
+> 它不链接进引擎，也不改变内核的依赖面；Windows 目标除系统 git 外还需随包携带 `opencodereview.exe`。
 
 ## 快速开始
 
 ```sh
+# 0. 源码构建需要 OCR submodule 与 Go 1.26.11（只装发行包不需要）：
+#    git clone --recurse-submodules …（已有克隆：git submodule update --init --recursive）
 # 1. 安装仓颉 SDK LTS 1.0.5：https://cangjie-lang.cn/download/1.0.5
 # 2. 构建并安装
 sh scripts/install.sh        # macOS 自动处理 SDK 兼容问题，装到 ~/.local/bin/cambium
@@ -508,10 +544,12 @@ window.CAMBIUM_EMBED = {
 4. **客户端可驱动的 git 操作是白名单制**：pull（--ff-only）/ push / commit / stash / unstash / fetch，
    刻意不提供 reset/clean/force-push。
 5. **非 git 目录降级但不放弃**：用文件 mtime 追踪并明确标注「非 git 模式」。
-6. **零第三方依赖**：外部依赖只有系统 `git`。
+6. **仓颉内核零第三方库依赖**：外部依赖只有系统 `git`。
    （⚠️ 这里原来写着「git 与 curl（AI 调用走 curl）」——AI 层移到客户端后
    `grep -rn curl src/` 零调用点，`doctor` 只检查 git。
    **残留的依赖声明比没有声明更糟**：它让用户去装一个根本没人用的二进制。）
+   发行包随附的 OpenCodeReview sidecar 是**独立进程**（构建期从固定 submodule 编译），
+   只在 `dendro delegate` 下调用，不进入引擎依赖图、不参与默认命令。
 
 ## 叙述生成
 
@@ -529,6 +567,8 @@ src/flow/     浅更新 / 深更新 / 状态聚合 / 仪表盘 / 报告 / agent 
 src/cli/      命令分发 + MCP 服务器（stdio JSON-RPC）
 scripts/      install.sh / cambium.sh / build-minimal-sdk.sh / package-release.sh /
              nc-graph-confidence.sh / nc-audit-2026-10-09.sh（负控：注入真缺陷→判据必须变红）
+build.cj      构建钩子：post-build 编译并自检 OCR 委托 sidecar、复制许可证/NOTICE
+third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用于 delegate sidecar）
 ```
 
 依赖方向严格单向：`util → kernel → flow → cli`；`graph` 只依赖 `util`，与 `kernel` 并列供 `flow`/`cli` 消费。
@@ -536,7 +576,7 @@ scripts/      install.sh / cambium.sh / build-minimal-sdk.sh / package-release.s
 ## 构建细节与已知边界
 
 见 [AGENTS.md](AGENTS.md)（仓颉编码约定、macOS SDK 兼容；测试基线以 `cjpm test` 实跑为准，
-v0.3.0 为 725 项——Linux 上有 3 条环境性红用例，见下）。
+当前 787 项——Linux 上有 3 条环境性红用例，见下）。
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
@@ -591,7 +631,7 @@ v0.3.0 为 725 项——Linux 上有 3 条环境性红用例，见下）。
   `testExecCaptureTerminatesTimedOutProcess`、`testExecCaptureTimeoutIsATotalBoundNotPerPhase`
   ——`/bin/sh` 是 dash，不认 `exec -a`；`testDocWriteFailureStillPersistsProgressToStore`
   ——没有 `chflags uchg`，「把文件锁成只读再写」这个前提造不出来（文档照常写成，
-  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 722/725；macOS 上未实跑。
+  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 784/787；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可

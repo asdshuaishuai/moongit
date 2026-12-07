@@ -40,6 +40,25 @@ IS_DARWIN=false
 
 BIN="target/release/bin/main"
 [ -f "$BIN" ] || { echo "先 cjpm build"; exit 1; }
+# 捆绑的 OpenCodeReview sidecar（build.cj 的 post-build 钩子产出）。
+# 发行包缺它 = `dendro delegate` 在用户机器上必然报「引擎包不完整」，
+# 所以宁可现在失败，也不发一个半残的包。
+SIDECAR="target/release/bin/opencodereview"
+OCR_LICENSE="target/release/bin/opencodereview-LICENSE.txt"
+OCR_VIEWER_NOTICE="target/release/bin/opencodereview-viewer-icons-NOTICE.txt"
+OCR_PROVIDER_NOTICE="target/release/bin/opencodereview-provider-icons-NOTICE.txt"
+if [ ! -f "$SIDECAR" ]; then
+  echo "[错误] 缺少捆绑的 OpenCodeReview sidecar：$SIDECAR"
+  echo "       先 cjpm build（post-build 钩子会构建它；--skip-script 会跳过钩子）"
+  exit 1
+fi
+for f in "$OCR_LICENSE" "$OCR_VIEWER_NOTICE" "$OCR_PROVIDER_NOTICE"; do
+  if [ ! -f "$f" ]; then
+    echo "[错误] 缺少 OpenCodeReview 的许可证/notice：$f"
+    echo "       这些文件由 build.cj 从 submodule 复制，缺了就说明构建产物不完整"
+    exit 1
+  fi
+done
 OUT="cambium-v${VERSION}-${PLATFORM}.tar.gz"
 
 # ------------------------------ 仓颉 runtime 定位 ------------------------------
@@ -62,6 +81,14 @@ mkdir -p "$STAGE/bin" "$STAGE/runtime/lib"
 cp "$BIN" "$STAGE/bin/cambium-cli"
 chmod 755 "$STAGE/bin/cambium-cli"
 CLI="$STAGE/bin/cambium-cli"
+
+# sidecar 与引擎同目录（resolveOcrSidecar 的同目录探测），许可证/notice 跟着走：
+# Apache-2.0 要求分发二进制时随附许可证与 notice，不能只留在 submodule 里。
+cp "$SIDECAR" "$STAGE/bin/opencodereview"
+chmod 755 "$STAGE/bin/opencodereview"
+cp "$OCR_LICENSE" "$STAGE/bin/opencodereview-LICENSE.txt"
+cp "$OCR_VIEWER_NOTICE" "$STAGE/bin/opencodereview-viewer-icons-NOTICE.txt"
+cp "$OCR_PROVIDER_NOTICE" "$STAGE/bin/opencodereview-provider-icons-NOTICE.txt"
 
 # ------------------------------ macOS：rpath 治理 + runtime 捆绑 ------------------------------
 if [ "$IS_DARWIN" = true ] && [ "${PLATFORM#darwin}" != "$PLATFORM" ]; then
@@ -106,6 +133,9 @@ if [ "$IS_DARWIN" = true ] && [ "${PLATFORM#darwin}" != "$PLATFORM" ]; then
   ensure_rpath "@executable_path/../runtime"
   ensure_rpath "@executable_path/../runtime/lib"
   codesign --force --sign - "$CLI"
+  # Go 链接器在 arm64 上通常已自签，但发行前统一重签一次不花什么时间：
+  # 包解压/复制后签名状态被破坏时，未签名 sidecar 会被 AMFI 直接 SIGKILL。
+  codesign --force --sign - "$STAGE/bin/opencodereview"
 
   # 打包前自检：不许残留任何绝对 rpath（不变量 9 的前置）。
   BAD_RPATH="$(otool -l "$CLI" | awk '/LC_RPATH/{f=1} f && /path / {print $2; f=0}' | grep -v '^@' || true)"
@@ -176,6 +206,9 @@ if [ -z "${cjHeapSize:-}" ]; then export cjHeapSize=1gb; fi
 SELF="$0"
 case "$SELF" in */*) ;; *) SELF="$(command -v "$SELF" 2>/dev/null || echo "$SELF")" ;; esac
 ROOT="$(dirname "$SELF")"
+# 捆绑的 sidecar 用绝对路径显式交给引擎：不依赖「引擎可执行文件同目录」的探测，
+# 也不让调用方 PATH 里的另一个 opencodereview 有机会顶替。调用方显式设置时不覆盖。
+if [ -z "${CAMBIUM_OCR_BIN:-}" ]; then export CAMBIUM_OCR_BIN="${ROOT}/bin/opencodereview"; fi
 # Linux 下 runtime 靠 LD_LIBRARY_PATH 解析（dylib 的相对 rpath 是 macOS 机制）
 case "$(uname -s)" in
   Linux) export LD_LIBRARY_PATH="${ROOT}/runtime/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ;;
@@ -186,7 +219,7 @@ chmod 755 "$STAGE/cambium"
 
 tar czf "$OUT" -C "$STAGE" cambium bin runtime
 echo "✓ $OUT"
-echo "  布局：cambium（启动器，注入 cjHeapSize=1gb）/ bin/cambium-cli / runtime/lib/"
+echo "  布局：cambium（启动器，注入 cjHeapSize=1gb）/ bin/cambium-cli / bin/opencodereview（委托 sidecar）/ runtime/lib/"
 
 # ------------------------------ 打包后自验（**真的跑**，不是打印口令） ------------------------------
 # ⚠⚠ 原来这里只**打印**自验口令、从不执行 ⇒ 坏包照样「✓」出厂（实测 v0.2.0：
@@ -202,5 +235,19 @@ if ! env -i "$VERIFY_DIR/cambium" --help >/dev/null 2>&1; then
   tar tzf "$OUT" | sed 's/^/         /'
   exit 1
 fi
+# sidecar 单独自验：Go 静态二进制，空环境里 `version` 必须成功。
+if ! env -i "$VERIFY_DIR/bin/opencodereview" version >/dev/null 2>&1; then
+  echo "[错误] 产物自验失败：捆绑的 OpenCodeReview sidecar 跑不起来"
+  echo "       判据：env -i ${VERIFY_DIR}/bin/opencodereview version"
+  tar tzf "$OUT" | sed 's/^/         /'
+  exit 1
+fi
+# 接线自验：真实走一遍 cambium → sidecar 的参数转发（preview --help 不落任何文件）。
+if ! env -i "$VERIFY_DIR/cambium" dendro delegate preview --help >/dev/null 2>&1; then
+  echo "[错误] 产物自验失败：cambium 找不到或调不动捆绑的 OpenCodeReview sidecar"
+  echo "       判据：env -i ${VERIFY_DIR}/cambium dendro delegate preview --help"
+  tar tzf "$OUT" | sed 's/^/         /'
+  exit 1
+fi
 rm -rf "$VERIFY_DIR"
-echo "  ✓ 自验通过：解包后能在空环境里跑起来（runtime 齐全）"
+echo "  ✓ 自验通过：引擎、仓颉 runtime、OCR sidecar 在空环境里都能跑，委托接线可用"

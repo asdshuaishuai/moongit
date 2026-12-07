@@ -1,5 +1,6 @@
 # 构建产物
 target/
+build-script-cache/
 *.log
 *.cjo
 *.o

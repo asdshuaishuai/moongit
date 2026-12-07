@@ -239,6 +239,10 @@ let VALUE_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）：--depth / --limit / --file / --kind 复用上面的
     "--lang", "--context", "--glob",
+    // dendro delegate（捆绑的 OpenCodeReview 委托模式）：这些参数原样转发给 sidecar，
+    // 仍然是引擎的参数空间（未知 flag 必须被拦下），只是消费方在子进程里。
+    "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
+    "--background", "-b", "--background-file", "-B", "--max-git-procs", "-f",
 ]
 
 /// 全部 CLI flag 白名单：全局 + 带值 + 布尔。
@@ -272,6 +276,9 @@ let KNOWN_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）
     "--lang", "--context", "--glob", "--ignore-case", "-i",
+    // dendro delegate（OCR 委托模式）：带值参数见 VALUE_FLAGS；这里补齐短别名与助记
+    "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
+    "--background", "-b", "--background-file", "-B", "--max-git-procs", "-f",
 ]
 
 /// token 是否长得像 flag。负数（-5）不是 flag。
@@ -1430,8 +1437,8 @@ func confidenceDbResultJson(path: String, findings: Int64, dimensions: Int64,
 func cmdDendro(rest: ArrayList<String>, ctx: CliContext): Int64 {
     if (rest.size == 0) {
         throw DgError.usage(T(
-            "Usage: cambium dendro <gen|query|db|check|patch|merge> ...  (gen <project> [--format text|json] [--no-ast] [--db] / query <project> / db <project> [--out F] / check <project> [--no-ast] [--llm] / patch <project> --patch <diff> / merge <algorithm.json> <agent.json>)",
-            "用法：cambium dendro <gen|query|db|check|patch|merge> …（gen <项目> [--format text|json] [--no-ast] [--db] / query <项目> / db <项目> [--out 文件] / check <项目> [--no-ast] [--llm] / patch <项目> --patch <diff> / merge <算法.json> <agent.json>）"))
+            "Usage: cambium dendro <gen|query|db|check|patch|merge|delegate> ...  (gen <project> [--format text|json] [--no-ast] [--db] / query <project> / db <project> [--out F] / check <project> [--no-ast] [--llm] / patch <project> --patch <diff> / merge <algorithm.json> <agent.json> / delegate <preview|rule> ...)",
+            "用法：cambium dendro <gen|query|db|check|patch|merge|delegate> …（gen <项目> [--format text|json] [--no-ast] [--db] / query <项目> / db <项目> [--out 文件] / check <项目> [--no-ast] [--llm] / patch <项目> --patch <diff> / merge <算法.json> <agent.json> / delegate <preview|rule> …）"))
     }
     match (rest[0]) {
         case "gen" =>
@@ -1440,6 +1447,9 @@ func cmdDendro(rest: ArrayList<String>, ctx: CliContext): Int64 {
             return cmdConfidence(rest, ctx)
         case "db" =>
             return cmdConfidence(rest, ctx)
+        case "delegate" =>
+            // 只驱动捆绑 OpenCodeReview 的委托模式（preview / rule）；委托契约归 OCR，不在此重实现
+            return cmdDendroDelegate(rest, ctx)
         case "check" =>
             // ⇔ graph confidence <项目> …：现算报告、不落盘（query 读的是已落盘的快照，两者不是一回事）
             if (rest.size < 2 || rest[1].startsWith("-")) {
@@ -1471,8 +1481,8 @@ func cmdDendro(rest: ArrayList<String>, ctx: CliContext): Int64 {
             return cmdGraph(args, ctx, legacyNote: false)
         case _ =>
             throw DgError.usage(T(
-                "Usage: cambium dendro <gen|query|db|check|patch|merge> ...",
-                "用法：cambium dendro <gen|query|db|check|patch|merge> …"))
+                "Usage: cambium dendro <gen|query|db|check|patch|merge|delegate> ...",
+                "用法：cambium dendro <gen|query|db|check|patch|merge|delegate> …"))
     }
     return 0
 }
@@ -1487,6 +1497,241 @@ func prefixed(head: String, rest: ArrayList<String>, from: Int64): ArrayList<Str
         i += 1
     }
     return args
+}
+
+// ------------------------------ dendro delegate（OCR 委托模式） ------------------------------
+
+/// 委托模式只放行这两个子命令。
+///
+/// OpenCodeReview 还有 review / scan 等模式——那些会在 OCR 进程里起 LLM、读 provider
+/// 密钥。引擎明确不做这件事（AI 通道归客户端），所以这里不提供入口；
+/// 不是「暂时没实现」，是能力边界：放行它们等于把一条隐藏的 LLM 通道塞回引擎。
+let OCR_DELEGATE_MODES: Array<String> = ["preview", "rule"]
+
+/// 委托子进程的等待预算。
+///
+/// preview 在超大仓库上要跑全树 git diff；300 秒与客户端 AI 通道的等待同量级。
+/// 超时按失败处理（半份 JSON 不当结果），绝不放宽成「拿到多少算多少」。
+let OCR_DELEGATE_TIMEOUT_MS: Int64 = 300000
+
+/// 正在运行的引擎可执行文件的绝对路径。
+///
+/// argv[0] 是事实——所有官方启动器（build 树 cambium.sh / install.sh 包装脚本 /
+/// 发行包根部启动器）都 exec 绝对路径；DEEPGIT_BIN 只是调用方的提示，排在 argv[0] 之后。
+/// 从 PATH 裸名启动时用 `which` 解析**引擎自己**的位置——这不是给 OCR 走 PATH 兜底，
+/// 只是把「我在哪」问清楚。
+func engineSelfPath(): String {
+    let argv = getCommandLine()
+    if (argv.size > 0 && argv[0].contains("/")) {
+        return argv[0]
+    }
+    match (getVariable("DEEPGIT_BIN")) {
+        case Some(v) =>
+            let t = v.trimAscii()
+            if (t.contains("/")) {
+                return t
+            }
+        case None => ()
+    }
+    var probe = "cambium"
+    if (argv.size > 0 && !argv[0].trimAscii().isEmpty()) {
+        probe = argv[0].trimAscii()
+    }
+    let r = execCapture("which", [probe], None, 8000)
+    if (r.exitCode == 0) {
+        let p = r.stdout.trimAscii()
+        if (!p.isEmpty()) {
+            return p
+        }
+    }
+    return ""
+}
+
+/// sidecar 文件名（Windows 用 .exe）。构建脚本按同一规则命名。
+func ocrSidecarName(): String {
+    match (getVariable("OS")) {
+        case Some(v) =>
+            if (v == "Windows_NT") {
+                return "opencodereview.exe"
+            }
+        case None => ()
+    }
+    return "opencodereview"
+}
+
+/// 定位捆绑的 OpenCodeReview sidecar。
+///
+/// 顺序：CAMBIUM_OCR_BIN（测试 / Canopy 打包态的显式绝对路径）→ 引擎同目录。
+/// 同目录认两个名字：
+///   · opencodereview   —— 构建树（target/release/bin）与发行包（bin/）的布局
+///   · .opencodereview  —— install.sh 的安装布局（隐藏名，避免覆盖用户在 PATH 里的同名工具）
+/// 找不到就明确失败，**不回退 PATH**：用户 PATH 里的 opencodereview 版本未知，
+/// 用它等于把委托 schema 交给一个不受控的二进制。
+func resolveOcrSidecar(overrideBin: Option<String>, selfPath: String, fileName: String): String {
+    match (overrideBin) {
+        case Some(raw) =>
+            let p = raw.trimAscii()
+            if (!p.isEmpty()) {
+                if (!fileExists(p)) {
+                    throw DgError("OCR_SIDECAR_MISSING", T(
+                        "CAMBIUM_OCR_BIN points to a missing file: ${p}",
+                        "CAMBIUM_OCR_BIN 指向的文件不存在：${p}"))
+                }
+                return p
+            }
+        case None => ()
+    }
+    if (selfPath.isEmpty() || !selfPath.contains("/")) {
+        throw DgError("OCR_SIDECAR_MISSING", T(
+            "Cannot locate the running engine binary, so the bundled OpenCodeReview sidecar cannot be found. Rebuild with `cjpm build` or reinstall the engine.",
+            "无法确定正在运行的引擎位置，因此找不到捆绑的 OpenCodeReview sidecar。请用 `cjpm build` 重建或重装引擎。"))
+    }
+    let dir = dirname(selfPath)
+    let visible = dir + "/" + fileName
+    if (fileExists(visible)) {
+        return visible
+    }
+    let hidden = dir + "/." + fileName
+    if (fileExists(hidden)) {
+        return hidden
+    }
+    throw DgError("OCR_SIDECAR_MISSING", T(
+        "The bundled OpenCodeReview sidecar is missing next to the engine (expected ${visible}). The engine package is incomplete — rebuild with `cjpm build` or reinstall the engine. Do not install OpenCodeReview separately: the engine ships a pinned version.",
+        "引擎旁边缺少捆绑的 OpenCodeReview sidecar（应有 ${visible}）。引擎包不完整——请用 `cjpm build` 重建或重装引擎。不要单独安装 OpenCodeReview：引擎自带固定版本。"))
+}
+
+/// 校验委托子命令并构造转发给 sidecar 的参数表（不含可执行文件名）。
+///
+/// 除「只放行 preview / rule」外不做任何自己的语法解释：参数原样转发，
+/// 委托契约（schema、规则解析、文件筛选、exclude 判定）全部归 OCR。
+/// 唯一的一处改写是 Cambium 全局 `--json` → OCR `--format json`：
+/// 前者是引擎其它命令的既定机器输出约定，后者是 OCR 的既有出口形状；
+/// 用户显式给了 --format（含 -f / --format=x）时以用户为准。
+func ocrDelegateArgs(rest: ArrayList<String>, json: Bool): ArrayList<String> {
+    if (rest.size < 2) {
+        throw DgError.usage(T(
+            "Usage: cambium dendro delegate <preview|rule> ... (run `cambium dendro delegate --help` for flags)",
+            "用法：cambium dendro delegate <preview|rule> …（参数见 `cambium dendro delegate --help`）"))
+    }
+    let mode = rest[1]
+    if (!OCR_DELEGATE_MODES.contains(mode)) {
+        throw DgError.usage(T(
+            "cambium dendro delegate only supports preview|rule (got '${mode}'); OpenCodeReview's review/scan modes are not available because the engine never runs an LLM",
+            "cambium dendro delegate 只支持 preview|rule（收到 '${mode}'）；OpenCodeReview 的 review/scan 模式不提供——引擎不跑 LLM"))
+    }
+    let out = ArrayList<String>()
+    out.add("delegate")
+    out.add(mode)
+    var hasFormat = false
+    var literal = false
+    var i: Int64 = 2
+    while (i < rest.size) {
+        let a = rest[i]
+        // `--` 之后是位置参数（路径可能以 - 开头），不参与格式探测，但原样转发。
+        if (!literal && a == "--") {
+            literal = true
+        }
+        if (!literal && (a == "--format" || a == "-f" || a.startsWith("--format=") || a.startsWith("-f="))) {
+            hasFormat = true
+        }
+        out.add(a)
+        i += 1
+    }
+    if (json && !hasFormat) {
+        out.add("--format")
+        out.add("json")
+    }
+    return out
+}
+
+func dendroDelegateHelp(): String {
+    if (uiLanguage() == "en") {
+        return "Usage: cambium dendro delegate <preview|rule> [flags]\n" +
+            "\n" +
+            "Delegation mode of the bundled OpenCodeReview (no LLM): emit the review spec\n" +
+            "(reviewable files / resolved rules) for a host agent to review with its own model.\n" +
+            "\n" +
+            "Flags:\n" +
+            "  --from REF              source ref (mutually exclusive with --commit)\n" +
+            "  --to REF                target ref (default: HEAD when --from is set)\n" +
+            "  -c, --commit HASH       single commit (vs its parent)\n" +
+            "  --repo DIR              repository root (default: current dir)\n" +
+            "  --rule FILE             JSON file with system review rules\n" +
+            "  --exclude PATTERNS      comma-separated gitignore-style excludes\n" +
+            "  -b, --background TEXT   review background (business context)\n" +
+            "  -B, --background-file FILE  background file (relative to the repo root)\n" +
+            "  --max-git-procs N       max concurrent git subprocesses (default 16)\n" +
+            "  -f, --format text|json  output format (--json implies --format json)\n" +
+            "\n" +
+            "Subcommands:\n" +
+            "  preview                 reviewable files with mode/ref metadata\n" +
+            "  rule <path...>          resolved review rules grouped by content"
+    }
+    return "用法：cambium dendro delegate <preview|rule> [参数]\n" +
+        "\n" +
+        "捆绑 OpenCodeReview 的委托模式（不调用 LLM）：输出 review spec\n" +
+        "（可审文件清单 / 解析后的规则）给宿主 agent 用自己的模型审查。\n" +
+        "\n" +
+        "参数：\n" +
+        "  --from REF              起始 ref（与 --commit 互斥）\n" +
+        "  --to REF                目标 ref（给了 --from 时默认 HEAD）\n" +
+        "  -c, --commit HASH       单个提交（对比其父提交）\n" +
+        "  --repo 目录             仓库根目录（默认当前目录）\n" +
+        "  --rule 文件             系统审查规则的 JSON 文件\n" +
+        "  --exclude 模式          逗号分隔的 gitignore 风格排除模式\n" +
+        "  -b, --background 文本   审查背景（业务上下文）\n" +
+        "  -B, --background-file 文件  背景文件（相对仓库根目录）\n" +
+        "  --max-git-procs N       最大并发 git 子进程数（默认 16）\n" +
+        "  -f, --format text|json  输出格式（--json 等价于 --format json）\n" +
+        "\n" +
+        "子命令：\n" +
+        "  preview                 可审文件清单与 mode/ref 元数据\n" +
+        "  rule <路径...>          按内容分组的解析后审查规则"
+}
+
+/// `cambium dendro delegate <preview|rule> …`：OpenCodeReview 委托模式的薄适配。
+///
+/// 委托模式本身（schema、规则解析、文件筛选、exclude 判定）全部由构建期嵌入的
+/// OpenCodeReview 负责——不在这里重实现一套，也不复制它的 skill/规则。
+/// 引擎只做三件事：① 只放行 preview / rule（OCR 的 LLM 模式不给入口）；
+/// ② 找到捆绑的 sidecar；③ 原样转发参数与输出、保留退出码。
+func cmdDendroDelegate(rest: ArrayList<String>, ctx: CliContext, timeoutMs!: Int64 = OCR_DELEGATE_TIMEOUT_MS): Int64 {
+    if (rest.size < 2) {
+        throw DgError.usage(T(
+            "Usage: cambium dendro delegate <preview|rule> ... (run `cambium dendro delegate --help` for flags)",
+            "用法：cambium dendro delegate <preview|rule> …（参数见 `cambium dendro delegate --help`）"))
+    }
+    if (rest[1] == "--help" || rest[1] == "help") {
+        printOut(dendroDelegateHelp())
+        return 0
+    }
+    let args = ocrDelegateArgs(rest, ctx.json)
+    let sidecar = resolveOcrSidecar(getVariable("CAMBIUM_OCR_BIN"), engineSelfPath(), ocrSidecarName())
+    let r = execCapture(sidecar, args.toArray(), None, timeoutMs)
+    // 超时先于任何回显判定：委托输出是给宿主 agent 的契约 JSON，
+    // 半份 JSON 一旦写进 stdout 就会被消费方当成结果。丢掉的字节数进错误信息，
+    // 便于判断卡在哪一步（退出码仍是护栏，但护栏不该是唯一防线）。
+    if (r.timedOut) {
+        throw DgError("OCR_DELEGATE_TIMEOUT", T(
+            "OpenCodeReview delegate timed out (${timeoutMs}ms); ${r.stdout.size} bytes of partial output were discarded, not treated as a result",
+            "OpenCodeReview 委托模式超时（${timeoutMs}ms）；已丢弃 ${r.stdout.size} 字节半份输出，不当作结果"))
+    }
+    // stdout/stderr 原样回显：委托输出是给宿主 agent 的契约文本 / JSON，
+    // 任何前缀、时间戳、重排都会破坏逐字节对比与消费方解析。
+    if (!r.stdout.isEmpty()) {
+        print(r.stdout)
+    }
+    // execCapture 用 -1 表示「命令根本没跑起来」（不存在 / 不可执行 / 启动失败），
+    // 与子进程自己的非 0 退出码要分开说：前者是引擎包的问题，后者是审查对象的问题。
+    if (r.exitCode == -1) {
+        throw DgError("OCR_DELEGATE_FAILED", T(
+            "Failed to run the bundled OpenCodeReview sidecar: ${sidecar}\n${r.stderr}",
+            "运行捆绑的 OpenCodeReview sidecar 失败：${sidecar}\n${r.stderr}"))
+    }
+    if (!r.stderr.isEmpty()) {
+        eprint(r.stderr)
+    }
+    return r.exitCode
 }
 
 /// `cambium dendro <gen|query|db> ...`（旧名别名 `cambium confidence <db|gen|query>`）：置信度（Dendro）命令家族。
@@ -4358,6 +4603,8 @@ func printHelp(): Unit {
         printOut("                           (nodes/edges with confidence tiers; query callers/callees via SQL)")
         printOut("  dendro db [project] [--out F]  Write the confidence report to a single-file SQLite DB")
         printOut("                           (findings/dimensions/penalty table)")
+        printOut("  dendro delegate <preview|rule> [--from R] [--to R] [--commit H]  Host-agent delegation")
+        printOut("                           (bundled OpenCodeReview; no LLM; --json = --format json)")
         printOut("  arch <gen|update|query> <project>  Architecture index: gen (arch.json, layout included)")
         printOut("                           / update (probe-driven, --force) / query [module] [--violations]")
         printOut("  index <gen|overview|update|query|search|grep|refs|impact|file>  Persistent code index")
@@ -4430,6 +4677,8 @@ func printHelp(): Unit {
     printOut("  graph db [项目] [--out F]  符号级索引写入单文件 SQLite（nodes/edges，含 tier 确信度；")
     printOut("                           agent 用 SQL 查 callers/callees）")
     printOut("  dendro db [项目] [--out F]  置信度报告写入单文件 SQLite（findings/dimensions/罚分表）")
+    printOut("  dendro delegate <preview|rule> [--from R] [--to R] [--commit H]  委托模式（宿主 agent 审查）")
+    printOut("                           （捆绑 OpenCodeReview；不调 LLM；--json = --format json）")
     printOut("  arch <gen|update|query> <项目>  架构索引：gen（arch.json，含布局坐标）/ update（探针增量，--force 强制）")
     printOut("                           / query [模块] [--violations]（违规对清单 + 环上模块）")
     printOut("  index <gen|overview|update|query|search|grep|refs|impact|file>  持久化代码索引（成员级，稳定 id）")

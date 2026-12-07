@@ -114,6 +114,21 @@ if [ -z "$BIN" ]; then
   exit 1
 fi
 
+# 捆绑的 OCR sidecar 由 build.cj 的 post-build 钩子放在引擎同目录。
+# 缺它时 `cambium dendro delegate` 在用户机器上必然报「引擎包不完整」，
+# 安装就该在这里失败，而不是装一个半残的 CLI。
+SIDECAR="$(dirname "$BIN")/opencodereview"
+if [ ! -x "$SIDECAR" ]; then
+  echo "[错误] 构建未产出 OpenCodeReview sidecar：$SIDECAR"
+  echo "       先 cjpm build（post-build 钩子会构建它；--skip-script 会跳过钩子）"
+  exit 1
+fi
+OCR_LICENSE="$(dirname "$BIN")/opencodereview-LICENSE.txt"
+if [ ! -f "$OCR_LICENSE" ]; then
+  echo "[错误] 构建未产出 OpenCodeReview LICENSE：$OCR_LICENSE"
+  exit 1
+fi
+
 # ------------------------------- 安装 CLI -------------------------------
 mkdir -p "$PREFIX"
 # ⚠️ 装的是**包装脚本**，不是裸二进制。原因：仓颉运行时的堆上限由环境变量 `cjHeapSize`
@@ -123,16 +138,30 @@ mkdir -p "$PREFIX"
 # `cjHeapSize=1gb` 下恒通过）。客户端按 `~/.local/bin/cambium` 发现引擎，也会走到这里。
 cp "$BIN" "$PREFIX/.cambium-bin"
 chmod 755 "$PREFIX/.cambium-bin"
+# sidecar 装成隐藏名：与真实二进制同目录（resolveOcrSidecar 的同目录探测），
+# 又不至于在 `ls` 里冒充一个用户命令。许可证/notice 跟着二进制走（Apache-2.0）。
+cp "$SIDECAR" "$PREFIX/.opencodereview"
+chmod 755 "$PREFIX/.opencodereview"
+cp "$OCR_LICENSE" "$PREFIX/.opencodereview-LICENSE.txt"
+for notice in opencodereview-viewer-icons-NOTICE.txt opencodereview-provider-icons-NOTICE.txt; do
+  if [ -f "$(dirname "$BIN")/$notice" ]; then
+    cp "$(dirname "$BIN")/$notice" "$PREFIX/.$notice"
+  fi
+done
 cat > "$PREFIX/cambium" <<'WRAP'
 #!/bin/sh
 # Cambium 启动器：给仓颉运行时一个够用的堆（只在未设置时设，尊重调用方的选择）。
 if [ -z "${cjHeapSize:-}" ]; then export cjHeapSize=1gb; fi
 SELF="$0"
 case "$SELF" in */*) ;; *) SELF="$(command -v "$SELF" 2>/dev/null || echo "$SELF")" ;; esac
-exec "$(dirname "$SELF")/.cambium-bin" "$@"
+DIR="$(dirname "$SELF")"
+# 捆绑的 OCR sidecar 与真实二进制同目录；显式给绝对路径，避免 PATH 上另一份
+# opencodereview（用户自己装的）被当成我们的委托实现。
+if [ -z "${CAMBIUM_OCR_BIN:-}" ]; then export CAMBIUM_OCR_BIN="$DIR/.opencodereview"; fi
+exec "$DIR/.cambium-bin" "$@"
 WRAP
 chmod 755 "$PREFIX/cambium"
-echo "✓ 已安装：$PREFIX/cambium（启动器；真实二进制：$PREFIX/.cambium-bin）"
+echo "✓ 已安装：$PREFIX/cambium（启动器；真实二进制：$PREFIX/.cambium-bin；OCR sidecar：$PREFIX/.opencodereview）"
 
 # 兼容软链：老脚本、老习惯里敲的还是 `deepgit`（上上次的名字）或 `moongit`（上次的）。
 #
@@ -160,6 +189,12 @@ fi
 echo
 echo "› 自检："
 "$PREFIX/cambium" doctor 2>&1 | head -12
+# 装完真的走一遍 cambium → sidecar 的委托接线（preview --help 不落文件）。
+if ! "$PREFIX/cambium" dendro delegate preview --help >/dev/null 2>&1; then
+  echo "  [错误] 自检失败：cambium 调不动捆绑的 OpenCodeReview sidecar"
+  exit 1
+fi
+echo "  ✓ OCR 委托接线正常（dendro delegate preview --help）"
 
 # macOS 客户端（Canopy.app）单独构建：
 #   sh Canopy/macos/build.sh   （在 Canopy 仓库中）

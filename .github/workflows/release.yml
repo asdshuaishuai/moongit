@@ -24,6 +24,9 @@ env:
   # 仓颉 SDK 版本（与引擎 cjpm.toml 的 cjc-version 一致）
   CJ_VERSION: '1.0.5'
   CJ_NSID: '142267'
+  # 构建期捆绑的 OpenCodeReview sidecar 用 Go 构建（third_party/open-code-review/go.mod
+  # 要求 1.26.10；这里固定一个可用的补丁版，别让 release 跟着 runner 的默认 Go 漂移）。
+  GO_VERSION: '1.26.11'
   # ⚠⚠ 仓颉 SDK 的「直链」`/packages/<ver>/<file>` **已失效**：
   #   它返回 404 页面（HTTP 200 + HTML，1.7KB），tar 必然失败
   #   —— 本 workflow 之前**从来没跑通过**（v0.1.0 的资产是手工上传的）。
@@ -43,6 +46,14 @@ jobs:
         with:
           # ⚠ 手动触发时默认 checkout **分支** ⇒ 打的包不是 tag 对应的代码 ⇒ 显式按 tag checkout
           ref: ${{ env.TAG_NAME }}
+          # build.cj 的 post-build 从 submodule 构建 OpenCodeReview sidecar；
+          # 不拉子模块 ⇒ 构建明确失败（宁可红，也不联网抓一份未固定的上游代码）。
+          submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          # submodule 里的 go.sum 才是 sidecar 的真实依赖集；缓存它省下每次 release 全量下载。
+          cache-dependency-path: third_party/open-code-review/go.sum
       - name: Install Cangjie SDK
         run: |
           set -euo pipefail
@@ -87,6 +98,13 @@ jobs:
         with:
           # ⚠ 手动触发时默认 checkout **分支** ⇒ 打的包不是 tag 对应的代码 ⇒ 显式按 tag checkout
           ref: ${{ env.TAG_NAME }}
+          # build.cj 的 post-build 从 submodule 构建 OpenCodeReview sidecar；
+          # 不拉子模块 ⇒ 构建明确失败（宁可红，也不联网抓一份未固定的上游代码）。
+          submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: third_party/open-code-review/go.sum
       - name: Install build deps
         run: |
           # ⚠ 引擎用 C 互操作链 libsqlite3 ⇒ 链接期需要 **dev** 包（只有运行时

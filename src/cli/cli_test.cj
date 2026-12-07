@@ -4864,3 +4864,314 @@ func testRenderCheckRejectsExtraPositionals(): Unit {
         removePathIfExists(base)
     }
 }
+
+// ------------------------------ dendro delegate（捆绑 OCR 委托模式） ------------------------------
+
+/// 写一个可执行的 shell sidecar（测试夹具）。仓颉 std 没有设置权限的 API，
+/// 借 /bin/chmod（同本文件既有的 chmod 000 先例）。返回可执行文件的绝对路径。
+func ocrTestSidecar(dir: String, name: String, script: String): String {
+    ensureDir(dir)
+    let p = dir + "/" + name
+    writeFileAtomic(p, script)
+    let r = execCapture("/bin/chmod", ["755", p], None, 5000)
+    @Assert(r.exitCode == 0)
+    return p
+}
+
+/// 剥掉注释后的 cli.cj 源码。源码 lint 必须先剥注释：解释缺陷的注释里
+/// 必然引用被禁掉的写法，不剥就会假红。
+func dendroDelegateStrippedSource(): String {
+    let raw = readFileTextChecked("src/cli/cli.cj").getOrThrow()
+    let sb = StringBuilder()
+    var blk = CjStripState.Normal
+    for (r in raw.split("\n")) {
+        let (l, nb) = stripCjCommentEx(r, blk)
+        blk = nb
+        sb.append(l)
+        sb.append("\n")
+    }
+    return sb.toString()
+}
+
+/// 取某个函数声明到下一个顶层函数之间的代码（不含注释）。找不到就断言失败，
+/// 绝不返回空串——空串会让调用方的 lint 变成永绿的安全带。
+func dendroDelegateFunctionBody(code: String, decl: String): String {
+    let a = code.indexOf(decl)
+    @Assert(a.isSome())
+    let rest = code[a.getOrThrow()..]
+    let b = rest.indexOf("\nfunc ")
+    @Assert(b.isSome())
+    return rest[0..b.getOrThrow()]
+}
+
+@Test
+func testDendroDelegateArgsOnlyAllowPreviewAndRule(): Unit {
+    // 委托模式只放行 OCR 的 preview / rule：review / scan 会在 OCR 进程里
+    // 起 LLM、读 provider 密钥——引擎明确不提供这条通道，放行就等于把
+    // 一条隐藏的 LLM 通道塞回引擎。拒绝必须是 usage（exit 2），不是静默转发。
+    let ok = ocrDelegateArgs(ArrayList<String>(["delegate", "preview", "--json"]), true)
+    @Assert(ok.size == 5)
+    @Assert(ok[0] == "delegate")
+    @Assert(ok[1] == "preview")
+    @Assert(ok[2] == "--json")
+    @Assert(ok[3] == "--format")
+    @Assert(ok[4] == "json")
+
+    let rule = ocrDelegateArgs(ArrayList<String>(["delegate", "rule", "src/a.py", "src/b.py"]), false)
+    @Assert(rule.size == 4)
+    @Assert(rule[0] == "delegate")
+    @Assert(rule[1] == "rule")
+    @Assert(rule[2] == "src/a.py")
+    @Assert(rule[3] == "src/b.py")
+
+    for (bad in ["review", "scan", "bogus"]) {
+        var threw = false
+        try {
+            let _ = ocrDelegateArgs(ArrayList<String>(["delegate", bad]), false)
+        } catch (e: DgError) {
+            threw = true
+            @Assert(e.exitCode == 2)
+            // 错误信息必须告诉调用方「只支持 preview|rule」，不是含糊的「未知参数」
+            @Assert(e.message.contains("preview|rule"))
+        }
+        @Assert(threw)
+    }
+
+    // 连模式都没给 → usage，不得当成 `delegate` 的默认模式跑起来
+    var threwEmpty = false
+    try {
+        let _ = ocrDelegateArgs(ArrayList<String>(["delegate"]), false)
+    } catch (e: DgError) {
+        threwEmpty = e.exitCode == 2
+    }
+    @Assert(threwEmpty)
+
+    // 命令分发真的接到了委托适配：cmdDendro 也必须拒绝 review（不是只有纯函数拒绝）
+    var threwDispatch = false
+    try {
+        let _ = cmdDendro(ArrayList<String>(["delegate", "review"]), CliContext(ArrayList<String>([])))
+    } catch (e: DgError) {
+        threwDispatch = e.exitCode == 2
+    }
+    @Assert(threwDispatch)
+}
+
+@Test
+func testDendroDelegateArgsForwardVerbatimAndMapJson(): Unit {
+    // 委托契约归 OCR：除 `--json` → `--format json` 这一处映射外，
+    // 参数必须逐字、逐序转发。顺序变了，`--` 前最后一个 flag 的语义就可能变。
+    let all = ocrDelegateArgs(ArrayList<String>(["delegate", "preview", "--repo", "/r", "--from", "main",
+        "--to", "HEAD", "--exclude", "a,b", "--rule", "/r.json", "--background", "bg",
+        "--background-file", "ctx.md", "--max-git-procs", "4", "-f", "text"]), true)
+    let expected = ["delegate", "preview", "--repo", "/r", "--from", "main", "--to", "HEAD",
+        "--exclude", "a,b", "--rule", "/r.json", "--background", "bg",
+        "--background-file", "ctx.md", "--max-git-procs", "4", "-f", "text"]
+    @Assert(all.size == expected.size)
+    for (i in 0..expected.size) {
+        @Assert(all[i] == expected[i])
+    }
+
+    // 显式格式优先：用户给了 --format / -f / --format=… 时绝不再追加
+    for (explicit in [ArrayList<String>(["delegate", "preview", "--format", "text"]),
+                      ArrayList<String>(["delegate", "preview", "-f", "text"]),
+                      ArrayList<String>(["delegate", "preview", "--format=json"]),
+                      ArrayList<String>(["delegate", "preview", "-f=json"])]) {
+        let out = ocrDelegateArgs(explicit, true)
+        var formats = 0
+        for (a in out) {
+            if (a == "--format" || a == "-f" || a.startsWith("--format=") || a.startsWith("-f=")) {
+                formats += 1
+            }
+        }
+        @Assert(formats == 1)
+        @Assert(out.size == explicit.size)   // 一个 token 都没多
+    }
+
+    // `--` 之后是字面量：路径可能就叫 `--format`，不得被当成格式探测而抑制注入
+    let literal = ocrDelegateArgs(ArrayList<String>(["delegate", "rule", "--", "--format", "json"]), true)
+    @Assert(literal.size == 7)
+    @Assert(literal[2] == "--")
+    @Assert(literal[3] == "--format")   // 原样的字面量
+    @Assert(literal[4] == "json")
+    @Assert(literal[5] == "--format")   // 追加的格式映射（字面量不算显式格式）
+    @Assert(literal[6] == "json")
+
+    // 没给 --json 就不注入（text 是 OCR 自己的默认，不替它改）
+    let text = ocrDelegateArgs(ArrayList<String>(["delegate", "preview"]), false)
+    @Assert(text.size == 2)
+}
+
+@Test
+func testOcrSidecarResolutionNeverFallsBackToPath(): Unit {
+    // sidecar 必须与正在运行的引擎绑定：CAMBIUM_OCR_BIN → 引擎同目录（可见名/隐藏名）。
+    // 绝不回退 PATH：用户 PATH 里的 opencodereview 版本未知，用它等于把委托 schema
+    // 交给一个不受控的二进制。这条测试把「PATH 上有同名工具」摆出来，断言它不被调用。
+    let base = "/tmp/deepgit-ocr-sidecar-${nowMillis()}"
+    let engineDir = base + "/engine"
+    let fakeBin = base + "/fakebin"
+    ensureDir(engineDir)
+    ensureDir(fakeBin)
+    let marker = base + "/path-ocr-called"
+    let _ = ocrTestSidecar(fakeBin, "opencodereview", "#!/bin/sh\necho called > ${marker}\nexit 0\n")
+    let self = ocrTestSidecar(engineDir, "cambium", "#!/bin/sh\nexit 0\n")
+
+    let oldPath = getVariable("PATH")
+    match (oldPath) {
+        case Some(p) => setVariable("PATH", fakeBin + ":" + p)
+        case None => setVariable("PATH", fakeBin)
+    }
+    try {
+        // 引擎同目录没有 sidecar：即使 PATH 上有同名工具，也必须明确失败
+        var threw = false
+        try {
+            let _ = resolveOcrSidecar(None, self, "opencodereview")
+        } catch (e: DgError) {
+            threw = true
+            @Assert(e.code == "OCR_SIDECAR_MISSING")
+            @Assert(e.exitCode == 1)
+        }
+        @Assert(threw)
+        @Assert(!fileExists(marker))   // PATH 上的 opencodereview 一次都没被执行
+
+        // 可见名（构建树 / 发行包 / Canopy 布局）
+        let visible = ocrTestSidecar(engineDir, "opencodereview", "#!/bin/sh\nexit 0\n")
+        @Assert(resolveOcrSidecar(None, self, "opencodereview") == visible)
+
+        // 隐藏名（install.sh 布局：避免覆盖用户 PATH 里的同名工具）
+        removePathIfExists(visible)
+        let hidden = ocrTestSidecar(engineDir, ".opencodereview", "#!/bin/sh\nexit 0\n")
+        @Assert(resolveOcrSidecar(None, self, "opencodereview") == hidden)
+
+        // 显式覆盖永远最高优先（Canopy 单包 / 测试）
+        let override = ocrTestSidecar(base + "/override", "ocr", "#!/bin/sh\nexit 0\n")
+        @Assert(resolveOcrSidecar(Some(override), self, "opencodereview") == override)
+
+        // 覆盖指向不存在的文件 → 报错，不得悄悄退回同目录那份
+        var threwMissing = false
+        try {
+            let _ = resolveOcrSidecar(Some(base + "/nope"), self, "opencodereview")
+        } catch (e: DgError) {
+            threwMissing = e.code == "OCR_SIDECAR_MISSING"
+        }
+        @Assert(threwMissing)
+
+        // 拿不到引擎自身绝对路径 → 明确失败（从 PATH 裸名启动也不猜）
+        var threwSelf = false
+        try {
+            let _ = resolveOcrSidecar(None, "cambium", "opencodereview")
+        } catch (e: DgError) {
+            threwSelf = e.code == "OCR_SIDECAR_MISSING"
+        }
+        @Assert(threwSelf)
+    } finally {
+        match (oldPath) {
+            case Some(p) => setVariable("PATH", p)
+            case None => setVariable("PATH", "")
+        }
+        removePathIfExists(base)
+    }
+}
+
+@Test
+func testDendroDelegateForwardsArgvAndExitCodeToSidecar(): Unit {
+    // 端到端（进程内）：cmdDendroDelegate 必须把参数逐字交给 sidecar，
+    // 并把 sidecar 的退出码原样返回——吞掉非 0 等于把「审查对象有问题」
+    // 谎报成「跑成了」。stdout/stderr 的原样回显在进程内捕获不到
+    // （仓颉测试无法重定向 stdout），由 __lintDendroDelegateMustNotDropSidecarOutput 钉住。
+    let base = "/tmp/deepgit-ocr-delegate-fake-${nowMillis()}"
+    ensureDir(base)
+    let argvFile = base + "/argv.txt"
+    let fake = ocrTestSidecar(base, "opencodereview",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argvFile + "\nprintf 'FAKE-OUT'\nprintf 'FAKE-ERR' >&2\nexit 7\n")
+
+    let old = getVariable("CAMBIUM_OCR_BIN")
+    setVariable("CAMBIUM_OCR_BIN", fake)
+    try {
+        let ctx = CliContext(ArrayList<String>(["dendro"]))
+        ctx.json = true
+        let rc = cmdDendroDelegate(ArrayList<String>(["delegate", "preview", "--from", "HEAD~1", "--to", "HEAD"]), ctx)
+        @Assert(rc == 7)
+        let argv = readFileTextChecked(argvFile).getOrThrow()
+        @Assert(argv == "delegate\npreview\n--from\nHEAD~1\n--to\nHEAD\n--format\njson\n")
+    } finally {
+        match (old) {
+            case Some(v) => setVariable("CAMBIUM_OCR_BIN", v)
+            case None => setVariable("CAMBIUM_OCR_BIN", "")
+        }
+        removePathIfExists(base)
+    }
+}
+
+@Test
+func testDendroDelegateTimeoutIsFailureNotPartialResult(): Unit {
+    // 超时按失败处理：不得把半份 JSON 当结果（stdout 里写了半份 JSON 时，
+    // 消费方唯一的护栏是退出码——但护栏不该是唯一防线）。
+    let base = "/tmp/deepgit-ocr-delegate-timeout-${nowMillis()}"
+    ensureDir(base)
+    let fake = ocrTestSidecar(base, "opencodereview", "#!/bin/sh\nprintf 'PARTIAL-JSON'\nsleep 30\n")
+    let old = getVariable("CAMBIUM_OCR_BIN")
+    setVariable("CAMBIUM_OCR_BIN", fake)
+    try {
+        var threw = false
+        try {
+            let _ = cmdDendroDelegate(ArrayList<String>(["delegate", "preview"]),
+                CliContext(ArrayList<String>(["dendro"])), timeoutMs: 400)
+        } catch (e: DgError) {
+            threw = true
+            @Assert(e.code == "OCR_DELEGATE_TIMEOUT")
+            @Assert(e.exitCode == 1)
+            @Assert(e.message.contains("400"))
+        }
+        @Assert(threw)
+    } finally {
+        match (old) {
+            case Some(v) => setVariable("CAMBIUM_OCR_BIN", v)
+            case None => setVariable("CAMBIUM_OCR_BIN", "")
+        }
+        removePathIfExists(base)
+    }
+}
+
+@Test
+func testDendroDelegateHelpNeverTouchesTheSidecar(): Unit {
+    // --help 必须在解析 sidecar 之前短路：CAMBIUM_OCR_BIN 指向不存在的文件，
+    // 仍然能看帮助（否则「包不完整」连怎么用都查不了）。
+    let base = "/tmp/deepgit-ocr-delegate-help-${nowMillis()}"
+    let old = getVariable("CAMBIUM_OCR_BIN")
+    setVariable("CAMBIUM_OCR_BIN", base + "/missing")
+    try {
+        let ctx = CliContext(ArrayList<String>(["dendro"]))
+        // 走完整分发：cmdDendro → cmdDendroDelegate
+        @Assert(cmdDendro(ArrayList<String>(["delegate", "--help"]), ctx) == 0)
+        @Assert(cmdDendro(ArrayList<String>(["delegate", "help"]), ctx) == 0)
+    } finally {
+        match (old) {
+            case Some(v) => setVariable("CAMBIUM_OCR_BIN", v)
+            case None => setVariable("CAMBIUM_OCR_BIN", "")
+        }
+    }
+}
+
+@Test
+func __lintDendroDelegateMustNotDropSidecarOutput(): Unit {
+    // stdout/stderr 在仓颉测试里捕获不到，只能钉接线：
+    //   · 子进程必须是 resolveOcrSidecar 找到的 sidecar（不许裸名走 PATH）
+    //   · stdout / stderr 必须原样回显（print(r.stdout) / eprint(r.stderr)）
+    //   · 退出码必须原样返回（return r.exitCode），不许映射成 0
+    //   · 超时必须走 OCR_DELEGATE_TIMEOUT 错误，不许当成正常输出
+    let code = dendroDelegateStrippedSource()
+    let body = dendroDelegateFunctionBody(code, "func cmdDendroDelegate(")
+    @Assert(body.contains("execCapture(sidecar, args.toArray(), None, timeoutMs)"))
+    @Assert(body.contains("print(r.stdout)"))
+    @Assert(body.contains("eprint(r.stderr)"))
+    @Assert(body.contains("return r.exitCode"))
+    @Assert(body.contains("OCR_DELEGATE_TIMEOUT"))
+    // 裸名启动 sidecar = 走 PATH，明令禁止
+    @Assert(!body.contains("\"opencodereview\""))
+
+    // 定位函数自己不得自带 PATH 兜底：不许调 execCapture / which / 读 PATH
+    let resBody = dendroDelegateFunctionBody(code, "func resolveOcrSidecar(")
+    @Assert(!resBody.contains("PATH"))
+    @Assert(!resBody.contains("execCapture"))
+    @Assert(!resBody.contains("which"))
+}
