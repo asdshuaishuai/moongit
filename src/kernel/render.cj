@@ -62,6 +62,17 @@ public func userDirtyCount(facts: RepoFacts): Int64 {
     return n
 }
 
+/// 用户视角的未跟踪文件数：引擎深更新刚生成的 README/AGENTS/CLAUDE 不能反过来把仓库标脏。
+public func userUntrackedCount(facts: RepoFacts): Int64 {
+    var n = facts.untrackedCount
+    for (f in facts.dirty.untrackedFiles) {
+        if (isManagedDoc(f)) {
+            n -= 1
+        }
+    }
+    return if (n < 0) { 0 } else { n }
+}
+
 /// 分支数口径披露：进度库里的 N 个 ≠ 仓库里的 N 个。
 ///
 /// 「上限当全量」这一族已经栽了 15 次，这里是第 16 次。
@@ -308,12 +319,13 @@ public func renderPulse(facts: RepoFacts, lang: String): String {
     }
 
     let notes = ArrayList<String>()
-    if (facts.untrackedCount > 0) {
+    let untracked = userUntrackedCount(facts)
+    if (untracked > 0) {
         // 同样：采样上限不等于总数，旧实现报「未跟踪 50」（实测真实 317）
         notes.add(if (facts.untrackedTruncated) {
-            "${facts.untrackedCount}+ 个未跟踪文件"
+            "${untracked}+ 个未跟踪文件"
         } else {
-            "${facts.untrackedCount} 个未跟踪文件"
+            "${untracked} 个未跟踪文件"
         })
     }
     if (facts.stashCount > 0) {
@@ -1044,6 +1056,26 @@ func testRenderPulseWithNotes(): Unit {
     @Assert(pulse.contains("7 个未跟踪文件"))
     @Assert(pulse.contains("2 条 stash"))
     @Assert(pulse.contains("3 个工作区"))
+}
+
+@Test
+func testRenderPulseExcludesGeneratedManagedDocsFromUntracked(): Unit {
+    let dirty = DirtyState(false, 0, 0, 2, 0, 2, ArrayList<String>(["README.md", "a.txt"]))
+    dirty.untrackedFiles = ArrayList<String>(["README.md", "a.txt"])
+    let facts = RepoFacts(
+        "git", "t", "/tmp/t", "", "feat/a", "main", "abc", "feat: x", nowIso(), "", 1,
+        ArrayList<BranchInfo>(), dirty, 0,
+        ArrayList<(String, String)>(), ArrayList<(Int64, String)>(),
+        1, ArrayList<(String, Int64)>(), ArrayList<String>(),
+        ArrayList<CommitInfo>(), ArrayList<CommitInfo>(), ArrayList<(String, Int64)>(),
+        ArrayList<String>(), ArrayList<String>(),
+        Option<ActivitySnapshot>.None, ArrayList<String>(),
+        ArrayList<(String, Int64)>(), 2, 1, Option<MergePlan>.None, ArrayList<(String, Int64)>(),
+    )
+    @Assert(userUntrackedCount(facts) == 1)
+    let pulse = renderPulse(facts, "zh")
+    @Assert(pulse.contains("1 个未跟踪文件"))
+    @Assert(!pulse.contains("2 个未跟踪文件"))
 }
 
 /// 用户文本写进渲染结果时必须限长。

@@ -10,7 +10,7 @@ Cambium Engine 用 git 自己的历史回答这两个问题：
 
 - **记录进度现状（按分支）**：每个分支做到哪、停滞多久、是否已合并，存进全局进度库。
 - **浅更新**：`git pull --ff-only` + 进度快照；默认不改写文档，显式 `--docs` 才写托管区域。
-- **深度更新文档**（手动触发）：先 pull，再基于全量历史同步 README / 既有 AGENTS / CLAUDE；agent 可通过 `--agent-plan` 提供托管区域内容，引擎负责校验、备份与写入。
+- **深度更新文档**（手动触发）：先 pull，再同步 README 与 agent 文档；缺失的根级规范文件 `README.md` / `AGENTS.md` / `AGENT.md` / `CLAUDE.md` 会直接创建。agent 可通过 `--agent-plan` 提供托管区域内容，引擎负责校验、备份与原子写入；自定义 agent 文档路径只在已存在时同步。
 
 > 文档更新只改写 Cambium 自己标记的区域，**其余内容逐字节保留**；写入前自动备份。
 

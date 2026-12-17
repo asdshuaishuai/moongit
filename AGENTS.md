@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 793 项测试（graph 82 / kernel 261 / flow 97 / util 101 / cli 135 / dendro 117）
-                    # Linux 上恰好 3 条环境性红（790/793），见不变量 148
+cjpm test           # 800 项测试（graph 82 / kernel 262 / flow 103 / util 101 / cli 135 / dendro 117）
+                    # Linux 上恰好 3 条环境性红（797/800），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3869,9 +3869,14 @@ AI 主要用于深度更新」。引擎仍 AI 无关，agent 只提供托管区�
 
 - `update` 默认先 `git pull --ff-only`（有 upstream 才拉；无 upstream 如实跳过），再记进度；
   **默认不写文档**。`--docs all|readme|agent` 是显式兼容出口。`track` 永不 pull。
-- `deep` 先 pull，再同步 README 与已存在的 AGENTS/AGENT/CLAUDE；`--agent-plan <json>` 只覆盖
-  `files.<file>.<region>`，文件清单、模板、标记校验、备份、锁与原子写入仍由引擎负责。
+- `deep` 先 pull，再同步 README 与 agent 文档；缺失的根级规范文件 `README.md` / `AGENTS.md` /
+  `AGENT.md` / `CLAUDE.md` 会直接创建，自定义 `agentDocCandidates` 路径只在已存在时同步。
+  `--agent-plan <json>` 只覆盖 `files.<file>.<region>`，文件清单、模板、标记校验、备份、锁与原子写入仍由引擎负责。
 - update/deep 回执恒发 `pull:{attempted,ok,skipped,output}`；失败 pull 中止，绝不拿旧事实继续写文档。
 - 判据：`testPullForUpdateSkipsNoUpstreamAndFastForwardsWhenPresent`、
-  `testUpdateCliDefaultsToPullAndNoDocs`、`testRunDeepAppliesAgentPlanOnlyInsideManagedRegions`。
-  负控：把 CLI 的 `skipDocs = docs.isEmpty()` 改成恒 false，浅更新判据真红。
+  `testUpdateCliDefaultsToPullAndNoDocs`、`testRunDeepAppliesAgentPlanOnlyInsideManagedRegions`、
+  `testRunDeepCreatesMissingManagedDocsAndIsIdempotent`、`testRunDeepDryRunReportsMissingDocsWithoutWriting`、
+  `testRunDeepScopesCreateOnlyRequestedDocs`、`testRunDeepAgentPlanCannotAddUnknownTargets`、
+  `testRunDeepDoesNotCreateMissingCustomAgentPath`、`testRunDeepPreflightBlocksAllWritesWhenExistingTargetMalformed`。
+  负控：把 CLI 的 `skipDocs = docs.isEmpty()` 改成恒 false，浅更新判据真红；恢复 deep 的 `docsPresent`
+  门控或空 agent 模板，创建/幂等判据真红；允许 agent-plan 新增目标，未知文件/traversal 判据真红。

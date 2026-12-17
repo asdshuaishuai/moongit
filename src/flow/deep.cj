@@ -73,6 +73,16 @@ public func validateDeepScope(scope: String): Unit {
     throw DgError.usage("scope 只能是 all | readme | agent，收到：${scope}")
 }
 
+/// 只允许创建托管清单里的根级规范文档；配置里的自定义路径缺失时仍不凭空创建。
+func isCreatableCanonicalDoc(file: String): Bool {
+    for (d in DEEPGIT_MANAGED_DOCS) {
+        if (file == d) {
+            return true
+        }
+    }
+    return false
+}
+
 public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): DeepResult {
     // 早于任何写操作：拼错的 scope 绝不能落到「全量重写」上去
     validateDeepScope(opts.scope)
@@ -105,7 +115,7 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
 
         // 章节内容：规则引擎确定性渲染。引擎是 AI 无关的——
         // LLM 增强由上层 AI 实现（Canopy.app）基于 /api/context 自行完成。
-        let provider = "rules"
+        let provider = if (opts.agentPlan.isEmpty()) { "rules" } else { "agent" }
         var highlights = ArrayList<String>()
         let (readmeOverview, readmeHistory, agentArch, agentCmds) = rulesDeepSections(facts, progress, config.language)
         let agentOverview = readmeOverview
@@ -121,36 +131,40 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
             config.language, "deep", startedAt,
         )
 
-        // 组装目标文档
+        // 组装目标文档：deep 不仅同步已有文件，也创建缺失的根级规范文档。
+        // 自定义 agentDocCandidates 只有已存在时才同步，避免引擎凭空写出用户没配置过的路径。
         var targets = ArrayList<(String, ArrayList<(String, String)>, String)>()
-        var hasReadme = false
-        for (f in facts.docsPresent) {
-            if (f.toAsciiLower() == "readme.md") {
-                hasReadme = true
-            }
-        }
-        if (opts.scope != "agent" && hasReadme) {
+        var selected = ArrayList<String>()
+        if (opts.scope != "agent") {
             let regions = ArrayList<(String, String)>()
             regions.add(("overview", readmeOverview))
             regions.add(("progress", progressReadme))
             regions.add(("history", readmeHistory))
             targets.add(("README.md", regions, "# ${facts.name}\n\n"))
+            selected.add("README.md")
         }
         if (opts.scope != "readme") {
             for (f in config.agentDocCandidates) {
+                if (f.toAsciiLower() == "readme.md") {
+                    continue
+                }
                 var present = false
                 for (d in facts.docsPresent) {
                     if (d == f) {
                         present = true
                     }
                 }
-                if (present) {
+                if (present || isCreatableCanonicalDoc(f)) {
+                    if (selected.contains(f)) {
+                        continue
+                    }
                     let regions = ArrayList<(String, String)>()
                     regions.add(("overview", agentOverview))
                     regions.add(("architecture", agentArch))
                     regions.add(("commands", agentCmds))
                     regions.add(("progress", progressAgent))
-                    targets.add((f, regions, ""))
+                    targets.add((f, regions, "# ${facts.name}\n\n"))
+                    selected.add(f)
                 }
             }
         }
@@ -382,6 +396,15 @@ func renderPreview(regions: ArrayList<(String, String)>): String {
 
 // ------------------------------ 测试 ------------------------------
 
+func deepChangeCreated(changes: ArrayList<(String, Bool, Bool, String, String)>, file: String): Bool {
+    for ((f, _, created, _, backup) in changes) {
+        if (f == file) {
+            return created && backup.isEmpty()
+        }
+    }
+    return false
+}
+
 @Test
 func testRunDeepOnRealRepo(): Unit {
     let base = "/tmp/deepgit-deep-${nowMillis()}"
@@ -438,6 +461,197 @@ func testRunDeepOnRealRepo(): Unit {
     removePathIfExists(base)
     removePathIfExists(deepgitPath(["store", pid]))
     // 复位必须排在所有 deepgitPath(...) 之后：提前复位会让上面的清理打到真实 store
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepCreatesMissingManagedDocsAndIsIdempotent(): Unit {
+    let base = "/tmp/deepgit-deep-create-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    let opts = DeepOptions()
+    let result = runDeep(project, Config.defaults(), opts)
+    @Assert(result.ok)
+    @Assert(result.provider == "rules")
+    for (file in ["README.md", "AGENTS.md", "AGENT.md", "CLAUDE.md"]) {
+        @Assert(fileExists(base + "/" + file))
+        @Assert(deepChangeCreated(result.docChanges, file))
+        let text = readFileTextOr(base + "/" + file, "")
+        @Assert(text.contains("deepgit:begin overview"))
+        @Assert(text.contains("deepgit:begin progress"))
+    }
+    let agents = readFileTextOr(base + "/AGENTS.md", "")
+    @Assert(agents.contains("deepgit:begin architecture"))
+    @Assert(agents.contains("deepgit:begin commands"))
+
+    let second = runDeep(project, Config.defaults(), opts)
+    for ((_, changed, _, _, _) in second.docChanges) {
+        @Assert(!changed)
+    }
+    removePathIfExists(base)
+    removePathIfExists(deepgitPath(["store", pid]))
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepDryRunReportsMissingDocsWithoutWriting(): Unit {
+    let base = "/tmp/deepgit-deep-create-dry-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    let opts = DeepOptions()
+    opts.dryRun = true
+    let result = runDeep(project, Config.defaults(), opts)
+    @Assert(result.ok)
+    @Assert(result.docChanges.size == 4)
+    for (file in ["README.md", "AGENTS.md", "AGENT.md", "CLAUDE.md"]) {
+        @Assert(!fileExists(base + "/" + file))
+        @Assert(deepChangeCreated(result.docChanges, file))
+    }
+    removePathIfExists(base)
+    removePathIfExists(deepgitPath(["store", pid]))
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepScopesCreateOnlyRequestedDocs(): Unit {
+    let base = "/tmp/deepgit-deep-create-scope-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    let readmeOnly = DeepOptions()
+    readmeOnly.scope = "readme"
+    @Assert(runDeep(project, Config.defaults(), readmeOnly).ok)
+    @Assert(fileExists(base + "/README.md"))
+    @Assert(!fileExists(base + "/AGENTS.md"))
+    @Assert(!fileExists(base + "/AGENT.md"))
+    @Assert(!fileExists(base + "/CLAUDE.md"))
+    let readmeBefore = readFileTextOr(base + "/README.md", "")
+
+    let agentOnly = DeepOptions()
+    agentOnly.scope = "agent"
+    @Assert(runDeep(project, Config.defaults(), agentOnly).ok)
+    @Assert(fileExists(base + "/AGENTS.md"))
+    @Assert(fileExists(base + "/AGENT.md"))
+    @Assert(fileExists(base + "/CLAUDE.md"))
+    @Assert(readFileTextOr(base + "/README.md", "") == readmeBefore)
+    removePathIfExists(base)
+    removePathIfExists(deepgitPath(["store", pid]))
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepAgentPlanCannotAddUnknownTargets(): Unit {
+    let base = "/tmp/deepgit-deep-create-plan-${nowMillis()}"
+    let testHome = base + "-home"
+    let planPath = base + "-plan.json"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    writeFileAtomic(planPath, "{\"files\":{\"README.md\":{\"overview\":\"AGENT_README\"},\"AGENTS.md\":{\"overview\":\"AGENT_GUIDE\"},\"UNKNOWN.md\":{\"overview\":\"NO\"},\"../outside.md\":{\"overview\":\"NO\"}}}")
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    let opts = DeepOptions()
+    opts.agentPlan = planPath
+    let result = runDeep(project, Config.defaults(), opts)
+    @Assert(result.ok)
+    @Assert(result.provider == "agent")
+    @Assert(readFileTextOr(base + "/README.md", "").contains("AGENT_README"))
+    @Assert(readFileTextOr(base + "/AGENTS.md", "").contains("AGENT_GUIDE"))
+    @Assert(!fileExists(base + "/UNKNOWN.md"))
+    @Assert(!fileExists(base + "/../outside.md"))
+    removePathIfExists(base)
+    removePathIfExists(planPath)
+    removePathIfExists(deepgitPath(["store", pid]))
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepDoesNotCreateMissingCustomAgentPath(): Unit {
+    let base = "/tmp/deepgit-deep-create-custom-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    let cfg = Config.defaults()
+    cfg.agentDocCandidates = ArrayList<String>(["docs/AGENTS.md"])
+    let opts = DeepOptions()
+    opts.scope = "agent"
+    let result = runDeep(project, cfg, opts)
+    @Assert(result.ok)
+    @Assert(!fileExists(base + "/docs/AGENTS.md"))
+    @Assert(result.docChanges.size == 0)
+    removePathIfExists(base)
+    removePathIfExists(deepgitPath(["store", pid]))
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepPreflightBlocksAllWritesWhenExistingTargetMalformed(): Unit {
+    let base = "/tmp/deepgit-deep-create-malformed-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    let malformed = "# T\n\n<!-- deepgit:begin progress -->\n用户手写\n"
+    writeFileAtomic(base + "/README.md", malformed)
+    writeFileAtomic(base + "/main.cj", "package sample\n")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+    let pid = projectIdFor(base)
+    let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+    var threw = false
+    try {
+        _ = runDeep(project, Config.defaults(), DeepOptions())
+    } catch (e: DgError) {
+        threw = e.code == "DOC_REGION_MALFORMED"
+    }
+    @Assert(threw)
+    @Assert(readFileTextOr(base + "/README.md", "") == malformed)
+    @Assert(!fileExists(base + "/AGENTS.md"))
+    @Assert(!fileExists(base + "/AGENT.md"))
+    @Assert(!fileExists(base + "/CLAUDE.md"))
+    removePathIfExists(base)
+    removePathIfExists(deepgitPath(["store", pid]))
     exitTestHome()
     removePathIfExists(testHome)
 }

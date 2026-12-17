@@ -164,6 +164,8 @@ public class DirtyState {
     public let conflicts: Int64
     public let total: Int64
     public let files: ArrayList<String>
+    /** 未跟踪文件路径（不进入 JSON 契约）：用于把引擎自己生成的托管文档排除在“用户未跟踪文件”之外。 */
+    public var untrackedFiles: ArrayList<String> = ArrayList<String>()
     // 读取本身是否成功。false 表示这些数字全是占位 0，不是「工作区确实为空」。
     // 没有这两个字段时，git 读失败会被压成 clean=true / 全 0，
     // deep 就会把「0 个跟踪文件、暂无新变化」当真实事实写进 README 托管区并 exit 0 谎报成功。
@@ -397,6 +399,7 @@ public func statusSummary(dir: String): DirtyState {
     var conflicts: Int64 = 0
     var total: Int64 = 0
     let files = ArrayList<String>()
+    let untrackedFiles = ArrayList<String>()
     for (line in r.stdout.split("\n")) {
         if (line.isEmpty()) {
             continue
@@ -409,6 +412,9 @@ public func statusSummary(dir: String): DirtyState {
         }
         if (xy == "??") {
             untracked += 1
+            if (!file.isEmpty()) {
+                untrackedFiles.add(file)
+            }
         } else if (xy == "DD" || xy == "AU" || xy == "UD" || xy == "UA" || xy == "DU" || xy == "AA" || xy == "UU") {
             conflicts += 1
         } else {
@@ -420,7 +426,9 @@ public func statusSummary(dir: String): DirtyState {
             }
         }
     }
-    return DirtyState(total == 0, staged, modified, untracked, conflicts, total, files)
+    let dirty = DirtyState(total == 0, staged, modified, untracked, conflicts, total, files)
+    dirty.untrackedFiles = untrackedFiles
+    return dirty
 }
 
 /// 提交日志。
