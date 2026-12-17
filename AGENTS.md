@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 787 项测试（graph 82 / kernel 261 / flow 95 / util 101 / cli 131 / dendro 117）
-                    # Linux 上恰好 3 条环境性红（784/787），见不变量 148
+cjpm test           # 790 项测试（graph 82 / kernel 261 / flow 95 / util 101 / cli 134 / dendro 117）
+                    # Linux 上恰好 3 条环境性红（787/790），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3161,7 +3161,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 3 条环境性红用例**（夹具依赖 macOS / bash 的行为，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 784/787。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 787/790。明细与处置见不变量 148。
 - **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
   卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
   验收前不要并行跑两套；单独重跑即绿。预检本身的这个薄弱点记在 `docs/ROADMAP.md`。
@@ -3426,7 +3426,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 三条红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **784/787、红的恰好是这 3 条**——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **787/790、红的恰好是这 3 条**——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。
@@ -3841,3 +3841,23 @@ home 目录与临时目录。
 - 判据：`testArchRenderKeepsSnapshotUntilUserRefreshes`（变动 → 复用 + stale + 逐字节不变；force →
   载荷连 HTML 重算、版本 +1、stale 归零；query 的 selfHealed=false）；负控：快照口径退回探针自愈 → 红。
   客户端 `GraphParseTest.graphForceFollowsUserRefreshNotBackgroundVerify` 钉 force 判定。
+
+### 不变量 164 · 两个图是独立交付物；代码图谱的置信度评估是可选能力包
+
+用户 2026-12-17 定稿：「代码索引是低配版的代码图谱；置信度评估 = 置信度 + OCR + 补丁，
+这三个是一个能力；客户端执行代码图谱时要判断是否进行置信度评估；架构图是另外一个功能；
+两个图都走引擎给的生成框架工具」。
+
+- **代码图谱**：基础模式只走 `index_*` / `render index`，不运行置信度、OCR 或补丁；增强模式把
+  `dendro_gen` + `dendro delegate preview|rule` + `dendro patch/merge` 作为同一个评估包，再渲染
+  `render index --confidence`。评估包是代码图谱的可选项，不是三个独立功能。
+- **架构图**：独立目标，只走 `arch_*` / `render arch`；不与代码图谱管线交叉，也没有置信度评估开关。
+- **生成框架**：`cambium skill graph --target codegraph|architecture [--confidence-evaluation on|off]`
+  是 playbook 唯一出口；`skillGraphWorkflow` 是唯一实现。客户端只播种目标仓库/目标/模式，agent 编排，
+  GUI 不静默直出生成管线。
+- **唯一工具注册表**：`src/flow/agent_registry.cj` 的 `mcpToolList()` 是唯一来源；MCP、CLI manifest、
+  Skill 与 `cambium agent capabilities` 都从它派生。capabilities 默认只列 32 个现行工具，10 个废弃别名
+  单独放 `deprecatedAliases`；别名仍可调用。`index_*` 始终公开，供其他 agent 快速定位代码。
+- 判据：`testSkillGraphTargetsSeparateBasicEnhancedAndArchitecture`（基础版无 Dendro/OCR/patch；
+  增强版含完整评估包；架构版无 index/Dendro/OCR/patch）、`testAgentToolsManifestCoversMcpRegistry`、
+  `testAgentCapabilitiesSurface`。负控：忽略 target/confidenceEvaluation、manifest 手抄清单、默认暴露废弃别名，均须真红。

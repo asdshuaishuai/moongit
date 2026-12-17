@@ -2423,6 +2423,70 @@ func testSkillGraphWorkflowSurface(): Unit {
     @Assert(skillMarkdown().contains("LLM 驱动的生成与多角度分析"))
 }
 
+/// 代码图谱与架构图必须是两个独立目标；代码图谱内部再分基础版与可选置信度评估包。
+/// 负控：把 target / confidenceEvaluation 参数忽略，旧的全量 playbook 会让三条断言全部真红。
+@Test
+func testSkillGraphTargetsSeparateBasicEnhancedAndArchitecture(): Unit {
+    let basic = skillGraphWorkflow(false, "codegraph", false)
+    @Assert(basic.contains("index gen"))
+    @Assert(basic.contains("render index"))
+    @Assert(!basic.contains("dendro gen"))
+    @Assert(!basic.contains("dendro delegate"))
+    @Assert(!basic.contains("dendro patch"))
+    @Assert(!basic.contains("--confidence"))
+
+    let enhanced = skillGraphWorkflow(false, "codegraph", true)
+    @Assert(enhanced.contains("index gen"))
+    @Assert(enhanced.contains("dendro gen"))
+    @Assert(enhanced.contains("dendro delegate"))
+    @Assert(enhanced.contains("dendro patch"))
+    @Assert(enhanced.contains("--confidence"))
+
+    let architecture = skillGraphWorkflow(false, "architecture", false)
+    @Assert(architecture.contains("arch gen"))
+    @Assert(architecture.contains("render arch"))
+    @Assert(!architecture.contains("index gen"))
+    @Assert(!architecture.contains("dendro"))
+    @Assert(!architecture.contains("delegate"))
+    @Assert(!architecture.contains("patch"))
+}
+
+/// MCP 是工具契约的唯一来源；CLI manifest 必须覆盖 MCP 全集（另加 CLI 兼容名），
+/// 不能各维护一份后悄悄漂移。负控：旧 agentToolsManifest 手抄清单会在这条真红。
+@Test
+func testAgentToolsManifestCoversMcpRegistry(): Unit {
+    let mcpNames = HashSet<String>()
+    for (t in Json.arrAt(mcpToolList(), "tools")) {
+        mcpNames.add(Json.strAt(t, "name", ""))
+    }
+    let manifestNames = HashSet<String>()
+    for (t in Json.arrAt(agentToolsManifest(), "tools")) {
+        manifestNames.add(Json.strAt(t, "name", ""))
+    }
+    for (n in mcpNames) {
+        @Assert(manifestNames.contains(n))
+    }
+}
+
+/// capabilities 是客户端/外部 agent 的唯一探测入口：两个图目标、代码图谱两模式、公开索引与工具表都在。
+@Test
+func testAgentCapabilitiesSurface(): Unit {
+    let c = agentCapabilities()
+    @Assert(Json.strAt(c, "engine", "") == "cambium")
+    @Assert(Json.boolAt(c, "indexPublic", false))
+    let graph = Json.getOr(c, "graphFramework")
+    @Assert(Json.strArrAt(graph, "targets").contains("codegraph"))
+    @Assert(Json.strArrAt(graph, "targets").contains("architecture"))
+    @Assert(Json.strArrAt(graph, "codegraphModes").contains("basic"))
+    @Assert(Json.strArrAt(graph, "codegraphModes").contains("confidence-evaluation"))
+    @Assert(Json.strArrAt(graph, "confidenceEvaluationBundle").contains("ocr"))
+    @Assert(Json.arrAt(c, "tools").size >= 20)
+    for (t in Json.arrAt(c, "tools")) {
+        @Assert(!Json.boolAt(t, "deprecated", false))
+    }
+    @Assert(Json.arrAt(c, "deprecatedAliases").size >= 1)
+}
+
 /// playbook 与数据面互钉（同不变量 43 的口径：teaching 面与数据面各留一份
 /// 必然漂移）。上一版实测抓到的真事故：
 ///   · 教 `graph arch <项目> --json` —— 而 arch 命令把裸 --json 当 HTML 输出，
@@ -4498,7 +4562,7 @@ func testMcpIndexToolsAreStructuredAndSyncedWithManifest(): Unit {
         for (n in added) { @Assert(names.contains(n)) }
         // ── `cambium tools --json` 同步 ──
         let manifest = Json.arrAt(agentToolsManifest(), "tools")
-        @Assert(Int64(manifest.size) == 37)  // 33 + 4（与 MCP 清单同一批旧名别名）
+        @Assert(Int64(manifest.size) == Int64(tools.size) + 4)  // MCP 全集 + 4 个历史 CLI 兼容名
         let mNames = HashSet<String>()
         var iqParams = ""
         for (t in manifest) {

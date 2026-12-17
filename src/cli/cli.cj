@@ -206,6 +206,7 @@ public func main2(argv: ArrayList<String>): Int64 {
         case "context" => return cmdContext(rest, ctx)
         case "docs" => return cmdDocs(rest, ctx)
         case "tools" => return cmdTools(rest, ctx)
+        case "agent" => return cmdAgent(rest, ctx)
         case "skill" => return cmdSkill(rest, ctx)
         case "report" => return cmdReport(rest, ctx)
         case "graph" => return cmdGraph(rest, ctx)
@@ -239,6 +240,8 @@ let VALUE_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）：--depth / --limit / --file / --kind 复用上面的
     "--lang", "--context", "--glob",
+    // skill graph：目标与可选置信度评估包
+    "--target", "--confidence-evaluation",
     // dendro delegate（捆绑的 OpenCodeReview 委托模式）：这些参数原样转发给 sidecar，
     // 仍然是引擎的参数空间（未知 flag 必须被拦下），只是消费方在子进程里。
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
@@ -276,6 +279,7 @@ let KNOWN_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）
     "--lang", "--context", "--glob", "--ignore-case", "-i",
+    "--target", "--confidence-evaluation",
     // dendro delegate（OCR 委托模式）：带值参数见 VALUE_FLAGS；这里补齐短别名与助记
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
     "--background", "-b", "--background-file", "-B", "--max-git-procs", "-f",
@@ -3985,6 +3989,23 @@ func cmdTools(rest: ArrayList<String>, ctx: CliContext): Int64 {
     return 0
 }
 
+func cmdAgent(rest: ArrayList<String>, ctx: CliContext): Int64 {
+    let refs = positionalsOnly(rest, VALUE_FLAGS)
+    let action = if (refs.size > 0) { refs[0] } else { "capabilities" }
+    match (action) {
+        case "capabilities" =>
+            let extra = ArrayList<String>()
+            if (refs.size > 1) {
+                for (i in 1..refs.size) { extra.add(refs[i]) }
+            }
+            rejectExtraPositionals("agent capabilities", extra, 0)
+            printOut(Json.pretty(agentCapabilities()))
+            return 0
+        case _ =>
+            throw DgError.usage(T("Usage: cambium agent capabilities", "用法：cambium agent capabilities"))
+    }
+}
+
 let SKILL_FRONTMATTER = "---\nname: cambium\ndescription: 用 Cambium 引擎管理本地 git 项目群的进度与代码：查现状、记进度、浅/深更新文档、"
     + "git 操作、里程碑；代码索引（按名字搜符号、查定义/调用点/引用/影响面/文件大纲、搜文本）让 agent 快速定位代码；"
     + "代码置信度、热力图与架构图；补丁置信度三层体检。适用于任何关于本地项目状态、分支进度、项目文档维护、"
@@ -4116,6 +4137,70 @@ func skillToolSection(): String {
     return "工具（${total} 个，分 ${groups.size} 组）：\n" + joinStrings(groups, "\n")
 }
 
+/// 代码图谱目标：基础版只走 index；增强版把置信度 + OCR + 补丁作为一个评估包。
+func skillCodeGraphWorkflow(en: Bool, confidenceEvaluation: Bool): String {
+    let sb = StringBuilder()
+    if (en) {
+        sb.append("## Code graph — index-only base graph\n\n")
+        sb.append("The engine is deterministic and AI-agnostic; YOU orchestrate the tools and report only engine facts.\n\n")
+        sb.append("1. `index gen <project>` (or `index update <project>` when a persisted index already exists).\n")
+        sb.append("2. `render index <project>` — render the structural graph. Do not enable the confidence overlay in this mode.\n")
+        sb.append("3. `render check index <project>` — verify the artifact exists; this probe never rebuilds.\n")
+        sb.append("4. Use `index overview` / `index query` / `index search` / `index refs` / `index impact` for drill-down.\n\n")
+        sb.append("This base mode does not run the confidence evaluation bundle: no confidence analysis, OCR delegation, or patch review. Keep the result structural and fast.\n")
+        if (confidenceEvaluation) {
+            sb.append("\n### Optional confidence evaluation bundle (enabled)\n\n")
+            sb.append("Treat confidence + OCR + patch as ONE capability package:\n")
+            sb.append("1. `dendro gen <project>` — persist the confidence snapshot.\n")
+            sb.append("2. `dendro delegate preview|rule` — select reviewable files and resolve review rules through the standard OCR delegate.\n")
+            sb.append("3. When a working-tree diff exists, run `dendro patch` → perform Layer 2 review → `dendro merge`.\n")
+            sb.append("4. `render index <project> --confidence` — overlay the snapshot on the same code graph.\n")
+            sb.append("5. `render check index <project>` and `dendro query <project>` — verify and report findings.\n")
+        }
+    } else {
+        sb.append("## 代码图谱——基础版（index-only）\n\n")
+        sb.append("引擎是确定性、AI 无关的内核；你负责编排工具，只报告引擎返回的事实。\n\n")
+        sb.append("1. `index gen <项目>`（已有持久化索引时用 `index update <项目>`）。\n")
+        sb.append("2. `render index <项目>`——渲染结构图；本模式不要启用置信度覆盖层。\n")
+        sb.append("3. `render check index <项目>`——验证产物存在；探测绝不自愈重建。\n")
+        sb.append("4. 用 `index overview` / `index query` / `index search` / `index refs` / `index impact` 下钻定位。\n\n")
+        sb.append("基础版不运行置信度评估包：不做置信度分析、OCR 委托或补丁复核，保持结构图快速可用。\n")
+        if (confidenceEvaluation) {
+            sb.append("\n### 可选置信度评估包（已启用）\n\n")
+            sb.append("置信度 + OCR + 补丁是同一个能力包，按序执行：\n")
+            sb.append("1. `dendro gen <项目>`——生成并持久化置信度快照。\n")
+            sb.append("2. `dendro delegate preview|rule`——用标准 OCR 委托模式筛选待复核文件、解析规则。\n")
+            sb.append("3. 工作区有 diff 时：`dendro patch` → 你做 Layer 2 复核 → `dendro merge`。\n")
+            sb.append("4. `render index <项目> --confidence`——把置信度叠加到同一张代码图谱。\n")
+            sb.append("5. `render check index <项目>` 与 `dendro query <项目>`——验证产物并报告疑点。\n")
+        }
+    }
+    return sb.toString()
+}
+
+/// 架构图目标：独立交付物，不与代码图谱管线交叉。
+func skillArchitectureWorkflow(en: Bool): String {
+    let sb = StringBuilder()
+    if (en) {
+        sb.append("## Architecture graph — independent deliverable\n\n")
+        sb.append("The engine is deterministic and AI-agnostic; YOU orchestrate and interpret. Do not run the code-graph pipeline for this target.\n\n")
+        sb.append("1. `arch gen <project>` (or `arch update <project>` for an existing snapshot).\n")
+        sb.append("2. `render arch <project>` — produce the standalone architecture HTML.\n")
+        sb.append("3. `render check arch <project>` — verify the artifact exists; never rebuild just to probe.\n")
+        sb.append("4. Read `arch query <project>` or `graph arch <project> --format json` and analyze five angles: module layering, responsibility view, dependency governance, business-domain reading (name-derived inference only), risks and actions.\n\n")
+        sb.append("Report artifact path/version, layer and responsibility distribution, violations/cycles, inferred domains, and the three most actionable risks. Architecture snapshots are user-controlled; do not regenerate merely because source changed.\n")
+    } else {
+        sb.append("## 架构图——独立交付物\n\n")
+        sb.append("引擎是确定性、AI 无关的内核；你负责编排与解读。本目标不走代码图谱管线。\n\n")
+        sb.append("1. `arch gen <项目>`（已有快照时用 `arch update <项目>`）。\n")
+        sb.append("2. `render arch <项目>`——生成独立架构图 HTML。\n")
+        sb.append("3. `render check arch <项目>`——验证产物存在；探测绝不自愈重建。\n")
+        sb.append("4. 读 `arch query <项目>` 或 `graph arch <项目> --format json`，从五个角度分析：模块分层、职责视图、依赖治理、业务域解读（只做命名推断）、风险与行动。\n\n")
+        sb.append("报告产物路径/版本、层与职责分布、违规/环、命名推断的业务域，以及最值得动的三项风险。架构图是用户控制的快照，不因源码变化自动重生。\n")
+    }
+    return sb.toString()
+}
+
 /// 图谱交付物生成工作流（LLM playbook 的**唯一来源**）。
 ///
 /// 【为什么在引擎】引擎 AI 无关——它不调 LLM，但它最清楚自己有两个
@@ -4127,6 +4212,19 @@ func skillToolSection(): String {
 /// 【谁消费】`cambium skill graph` 独立出口（客户端播种 agent 任务用）、
 /// skillMarkdown 尾部章节（完整教学包）。两处共用本函数——两份手抄必然漂移。
 func skillGraphWorkflow(en: Bool): String {
+    return skillGraphWorkflow(en, "", true)
+}
+
+func skillGraphWorkflow(en: Bool, target: String, confidenceEvaluation: Bool): String {
+    if (target == "architecture") {
+        return skillArchitectureWorkflow(en)
+    }
+    if (target == "codegraph") {
+        return skillCodeGraphWorkflow(en, confidenceEvaluation)
+    }
+    if (!target.isEmpty()) {
+        throw DgError.usage(T("target 只能是 codegraph | architecture", "target must be codegraph | architecture"))
+    }
     let sb = StringBuilder()
     if (en) {
         sb.append("## Graph deliverables: LLM-driven generation & multi-angle analysis\n\n")
@@ -4277,8 +4375,34 @@ func cmdSkill(rest: ArrayList<String>, ctx: CliContext): Int64 {
     match (action) {
         case "graph" =>
             // 图谱生成工作流的独立出口：客户端播种 agent 任务、外部编码 agent
-            // 单取这一节，不必吞下整份教学包。与 skillMarkdown 尾部同源。
-            printOut(skillGraphWorkflow(isEnglish(loadConfig().language)))
+            // 单取这一节，不必吞下整份教学包。target 把代码图谱与架构图分开；
+            // codegraph 的 confidenceEvaluation 决定是否运行「置信度 + OCR + 补丁」评估包。
+            let target = match (flagValue(rest, "--target")) {
+                case Some(v) => v
+                case None => ""
+            }
+            let ceRaw = match (flagValue(rest, "--confidence-evaluation")) {
+                case Some(v) => v.toAsciiLower()
+                case None => "on"
+            }
+            if (target != "" && target != "codegraph" && target != "architecture") {
+                throw DgError.usage(T("target 只能是 codegraph | architecture", "target must be codegraph | architecture"))
+            }
+            if (ceRaw != "on" && ceRaw != "off" && ceRaw != "true" && ceRaw != "false") {
+                throw DgError.usage(T("--confidence-evaluation 只能是 on|off", "--confidence-evaluation must be on|off"))
+            }
+            let confidenceEvaluation = ceRaw == "on" || ceRaw == "true"
+            let md = skillGraphWorkflow(isEnglish(loadConfig().language), target, confidenceEvaluation)
+            if (ctx.json) {
+                let o = Json.obj()
+                let targetLabel = if (target.isEmpty()) { "all" } else { target }
+                Json.set(o, "target", Json.of(targetLabel))
+                Json.set(o, "confidenceEvaluation", Json.of(confidenceEvaluation))
+                Json.set(o, "playbook", Json.of(md))
+                printOut(Json.pretty(o))
+            } else {
+                printOut(md)
+            }
             return 0
         case "print" =>
             printOut(skillMarkdown())
@@ -4303,7 +4427,7 @@ func cmdSkill(rest: ArrayList<String>, ctx: CliContext): Int64 {
             }
             return 0
         case _ =>
-            throw DgError.usage(T("Usage: cambium skill <print|graph|install> [--dir D]", "用法：cambium skill <print|graph|install> [--dir D]"))
+            throw DgError.usage(T("Usage: cambium skill <print|graph|install> [--dir D] [--target codegraph|architecture] [--confidence-evaluation on|off]", "用法：cambium skill <print|graph|install> [--dir D] [--target codegraph|architecture] [--confidence-evaluation on|off]"))
     }
 }
 
@@ -4586,8 +4710,9 @@ func printHelp(): Unit {
         printOut("  context [project] [--budget N]  Emit the agent context pack (markdown; budget = char budget)")
         printOut("  docs [project]           Print project README/AGENTS/CLAUDE verbatim (--json)")
         printOut("  tools                    Print the agent tool manifest (JSON)")
+        printOut("  agent capabilities       Print transports, graph framework and canonical tool registry (JSON)")
         printOut("  mcp                      Run as an MCP server (stdio JSON-RPC; for Claude and other agent hosts)")
-        printOut("  skill <print|install>    Print/install the agent Skill pack (--dir for the target directory)")
+        printOut("  skill <print|graph|install>  Print/install the agent Skill pack; graph accepts --target codegraph|architecture and --confidence-evaluation on|off")
         printOut("  report [project] [--out F]  Export a Markdown progress report")
         printOut("  graph [overview|tree|symbol|impact|arch|functions] [project]")
         printOut("  dendro <gen|query|db|check|patch|merge>  Confidence (Dendro):")
@@ -4665,8 +4790,9 @@ func printHelp(): Unit {
     printOut("  context [项目] [--budget N]  输出 agent 上下文包（markdown，budget=字符预算）")
     printOut("  docs [项目]                输出项目 README/AGENTS/CLAUDE 原文（--json）")
     printOut("  tools                    输出 agent 工具清单（JSON）")
+    printOut("  agent capabilities       输出传输面、图谱生成框架与唯一工具注册表（JSON）")
     printOut("  mcp                      以 MCP 服务器运行（stdio JSON-RPC；供 Claude 等 agent 宿主接入）")
-    printOut("  skill <print|install>    输出/安装 agent Skill 教学包（--dir 指定目录）")
+        printOut("  skill <print|graph|install>    输出/安装 agent Skill 教学包；graph 支持 --target codegraph|architecture 与 --confidence-evaluation on|off")
     printOut("  report [项目] [--out F]  导出 Markdown 进度报告")
     printOut("  graph [overview|tree|symbol|impact|arch|confidence|patchconf] [项目]")
     printOut("                           patchconf：补丁级置信度三层架构（--patch 分析 / --skill 取 Agent 任务")

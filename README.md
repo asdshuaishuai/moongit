@@ -262,7 +262,7 @@ cambium mcp                      # stdio JSON-RPC（2024-11-05）
 {"mcpServers": {"cambium": {"command": "/path/to/cambium", "args": ["mcp"]}}}
 ```
 
-提供 **38 个工具**（32 个现行 + 6 个旧名别名；别名在 `tools/list` 里带 `deprecated: true` 与 `replacedBy`）：
+提供 **42 个工具**（32 个现行 + 10 个旧名别名；别名在 `tools/list` 里带 `deprecated: true` 与 `replacedBy`）：
 - 项目管理：`list_projects`、`add_project`
 - 上下文与状态：`get_group_context`、`get_project_context`、`get_project_status`、`get_dashboard`、`get_project_docs`、`get_journal`
 - 更新与追踪：`run_shallow_update`、`run_deep_update`、`run_track`
@@ -275,15 +275,21 @@ cambium mcp                      # stdio JSON-RPC（2024-11-05）
   `codegraph_confidence`、`confidence_gen`、`confidence_query`、`codegraph_patch_confidence`、`codegraph_patch_merge`
 
 `index_*` 工具同时返回 `content[0].text`（人读摘要）与 `structuredContent`（与 CLI `--json` 同形的对象）；
-只读工具带 `annotations.readOnlyHint`。另有 resources（deepgit://project/{id}）与 prompts（project_brief）。
-> MCP 工具表与 CLI 的 `cambium tools --json`（33 项）**是两份注册表**，服务不同运行时、
-> 能力集本就可以不同——要紧的是差异是**有意识**的（见 `AGENTS.md` 不变量 43）。
-> 数字要跟着清单走：这两处都漂过（审查 M25 实测两处各差 3 项）。
+只读工具带 `annotations.readOnlyHint`，结构化工具带 `outputSchema`。另有 resources（deepgit://project/{id}）与 prompts（project_brief）。
+> MCP 工具表是唯一注册表；CLI 的 `cambium tools --json` 从它投影，并额外保留 4 个历史 CLI 兼容名
+> （`get_milestones` / `git_commit` / `git_pull_push` / `milestone_done`），因此 manifest 为 46 项。
+> `cambium agent capabilities --json` 只返回 32 个现行工具，并把 10 个别名单独放进 `deprecatedAliases`；
+> 别名仍可调用，但默认发现不再推荐。
 
 ### 3. Skill（教学包，让编码类 agent 学会用引擎）
 
 ```sh
 cambium skill print              # 输出 SKILL.md 内容
+cambium skill graph             # 输出完整图谱生成 playbook
+cambium skill graph --target codegraph --confidence-evaluation off  # 基础代码图谱（index-only）
+cambium skill graph --target codegraph --confidence-evaluation on   # 代码图谱 + 置信度/OCR/补丁评估包
+cambium skill graph --target architecture                           # 独立架构图
+cambium agent capabilities       # 客户端/外部 agent 的运行时能力探测（JSON）
 cambium skill install            # 安装到 ~/.zcode/skills/cambium/SKILL.md（--dir 可指定）
 ```
 
@@ -374,9 +380,10 @@ cambium index overview <项目>                  # 计数：符号 / 边 / 调�
   「显示打开按钮还是生成按钮」。MCP 形态是 `render(target=check, artifact=arch|index)`。
   agent 工具清单与 MCP schema 的参数对账由 `testToolManifestAndMcpSchemaParamsAgreeOnSharedTools` 钉住
   （manifest 少声明一个参数，模型在客户端环境就永远调不到它）。
-- `cambium skill graph`：LLM 驱动图谱生成的 **playbook 独立出口**——两份交付物的步骤、回执语义
-  （复用 / 重绘）、「绝不自愈」红线，以及架构图的五个分析角度（模块分层 / 职责视图 / 依赖治理 / 业务域解读 / 风险与建议）。
-  教学包尾部带同一章节：`skillGraphWorkflow` 是唯一出处。
+- `cambium skill graph`：LLM 驱动图谱生成的 **playbook 独立出口**。`--target` 把两个交付物分开：
+  `codegraph` 与 `architecture`；代码图谱再用 `--confidence-evaluation on|off` 决定是否运行
+  「置信度 + OCR + 补丁」评估包。基础版只走 index/query/render，增强版才走 Dendro/OCR/patch；
+  架构图只走 `arch_*` / `render arch`，不与代码图谱管线交叉。教学包尾部带同一章节：`skillGraphWorkflow` 是唯一出处。
 - 架构图新增**职责视图**：文件按文件名职责词归入入口 / 界面 / 服务 / 数据 / 存储 / 支撑，产物带
   `roles` / `roleLanes` / `roleEdges` / `roleViolations`（词法级——转述时要声明）。
 - git 面板：`cambium git status` 的条目出口与 `cambium git commit --paths` 的部分暂存提交，回执统一成
@@ -576,7 +583,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 ## 构建细节与已知边界
 
 见 [AGENTS.md](AGENTS.md)（仓颉编码约定、macOS SDK 兼容；测试基线以 `cjpm test` 实跑为准，
-当前 787 项——Linux 上有 3 条环境性红用例，见下）。
+当前 790 项——Linux 上有 3 条环境性红用例，见下）。
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
@@ -631,7 +638,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
   `testExecCaptureTerminatesTimedOutProcess`、`testExecCaptureTimeoutIsATotalBoundNotPerPhase`
   ——`/bin/sh` 是 dash，不认 `exec -a`；`testDocWriteFailureStillPersistsProgressToStore`
   ——没有 `chflags uchg`，「把文件锁成只读再写」这个前提造不出来（文档照常写成，
-  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 784/787；macOS 上未实跑。
+  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 787/790；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可

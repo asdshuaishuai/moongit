@@ -578,95 +578,89 @@ public func safeSliceAtLine(s: String, maxBytes: Int64): String {
 /// 路由是调用方的事，且已有两处活的实现：客户端 `executeTool` 的 switch、
 /// MCP 的 `mcpCallTool` 分支。
 public func agentToolsManifest(): JsonValue {
+    // MCP 注册表是唯一真相源；CLI manifest 只做投影，并补少量历史 CLI 兼容名。
     let arr = ArrayList<JsonValue>()
-    func addTool(name: String, desc: String, params: String) {
-        let t = Json.obj()
-        Json.set(t, "name", Json.of(name))
-        Json.set(t, "description", Json.of(desc))
-        Json.set(t, "params", Json.of(params))
-        arr.add(t)
+    for (t in Json.arrAt(mcpToolList(), "tools")) {
+        let name = Json.strAt(t, "name", "")
+        if (name.isEmpty()) { continue }
+        let schema = Json.getOr(t, "inputSchema")
+        let params = ArrayList<String>()
+        match (Json.asObj(Json.getOr(schema, "properties"))) {
+            case Some(props) => for (pair in props) { params.add(pair[0]) }
+            case None => ()
+        }
+        let required = ArrayList<String>()
+        match (Json.asArr(Json.getOr(schema, "required"))) {
+            case Some(req) => for (v in req) {
+                match (Json.asStr(v)) {
+                    case Some(s) => required.add(s)
+                    case None => ()
+                }
+            }
+            case None => ()
+        }
+        let o = Json.obj()
+        Json.set(o, "name", Json.of(name))
+        Json.set(o, "description", Json.of(Json.strAt(t, "description", "")))
+        Json.set(o, "params", Json.of(joinStrings(params, ",")))
+        Json.set(o, "requiredParams", jsonStrArray(required))
+        if (Json.boolAt(t, "deprecated", false)) {
+            Json.set(o, "deprecated", Json.of(true))
+            Json.set(o, "replacedBy", Json.of(Json.strAt(t, "replacedBy", "")))
+        }
+        if (Json.has(t, "annotations")) {
+            Json.set(o, "annotations", Json.getOr(t, "annotations"))
+        }
+        arr.add(o)
     }
 
-    /// 旧名别名的清单条目（**机器可读**的废弃标记）。
-    ///
-    /// ⚠️ 为什么要有这个：描述里那句「（旧名别名，将移除）」只有**人**看得见；
-    ///   客户端/宿主要「别再推荐这个工具」就得有**机器可读**的字段
-    ///   ⇒ `deprecated: true` + `replacedBy: "<新工具名>"`。
-    /// ⚠️ **行为不变**：别名仍走各自原有的 handler（已配好的客户端不断）——
-    ///   标记只影响「推荐谁」，不影响「还能不能用」。
-    func addToolDeprecated(name: String, desc: String, params: String, replacedBy: String) {
-        let t = Json.obj()
-        Json.set(t, "name", Json.of(name))
-        Json.set(t, "description", Json.of(desc))
-        Json.set(t, "params", Json.of(params))
-        Json.set(t, "deprecated", Json.of(true))
-        Json.set(t, "replacedBy", Json.of(replacedBy))
-        arr.add(t)
+    func addCliAlias(name: String, desc: String, params: String, required: Array<String>) {
+        let o = Json.obj()
+        Json.set(o, "name", Json.of(name))
+        Json.set(o, "description", Json.of(desc))
+        Json.set(o, "params", Json.of(params))
+        let reqJson = ArrayList<JsonValue>()
+        for (r in required) { reqJson.add(Json.of(r)) }
+        Json.set(o, "requiredParams", JArr(reqJson))
+        Json.set(o, "surface", Json.of("cli"))
+        arr.add(o)
     }
-
-    // ⚠️ budget/limit 与 MCP schema（mcp.cj 的 get_group_context /
-    // get_project_context / get_journal）及处理器（budget/limit 的 strictIntArg
-    // 消费点）三方同步——MCP 宿主可调而 manifest 不声明，客户端环境的模型
-    // 就拿不到预算/条数控制（与 render 的 artifact 同一漂移形状）。
-    addTool("get_group_context", "获取整个项目群的总览上下文（活跃度/改动/分支/待合入）。params: budget（上下文字符预算，默认 12000）", "budget")
-    addTool("get_project_context", "获取单个项目的深度上下文（分支进度/脉搏/日志/里程碑）。params: name, budget（上下文字符预算）", "name,budget")
-    addTool("get_project_docs", "读取项目内 README/AGENTS/CLAUDE 原文。params: name", "name")
-    addTool("get_journal", "读取项目的进度日志。params: name, limit（条数，默认 8）", "name,limit")
-    addTool("get_milestones", "列出全部里程碑及其 git 感知进度", "")
-    addTool("run_shallow_update", "对项目执行浅更新：记录各分支进度并刷新文档托管区域。params: name", "name")
-    addTool("run_deep_update", "对项目执行深度更新：重写 overview/architecture/commands/history。params: name", "name")
-    addTool("git_commit", "提交项目的全部未提交改动。params: name, message", "name,message")
-    addTool("git_pull_push", "对项目执行 git pull（--ff-only）或 push。params: name, op(pull|push)", "name,op")
-    addTool("milestone_done", "把里程碑标记为达成。params: project, name", "project,name")
-    // ── 图能力新工具面（arch / index / confidence / render）──
-    addTool("arch_gen", "架构构建：模块聚合 + 分层判定 + 泳道布局，持久化 arch.json，返回模块/违规摘要（format=json 出全量布局数据）。params: name, format(text|json)", "name,format")
-    addTool("arch_update", "架构增量更新：源探针一致则跳过（已最新），过期/缺失则重算重建（版本 +1）。params: name, force", "name,force")
-    addTool("arch_query", "架构查询：不带 module 出总览（模块 fanIn/fanOut/instability + 违规/环计数）；给 module 出单模块详情（入/出依赖逐条 + 权重）；violations=true 出违规对全清单 + 环上模块。params: name, module, violations", "name,module,violations")
-    addTool("index_gen", "符号级索引生成：写 codegraph.db + index.json，返回统计（文件/符号/边/版本）。params: name, depth, format(json|tree)", "name,depth,format")
-    addTool("index_update", "索引增量更新：源探针一致则跳过，过期/缺失则重建（版本 +1）。params: name, force", "name,force")
-    addTool("index_overview", "索引总览：db 的 SQL 聚合统计（符号/调用边/文件/按种类分桶/调用点数与未解析数/调用边确信度分层）。params: name", "name")
-    addTool("index_query", "索引查询：symbol 模式 = 定义处（稳定 id/qual/file:line:col/签名/可见性/声明处）+ 调用方 + 被调（每条带确信度 tier 与调用点位置），裸名对应多个定义时给 ambiguous 与逐定义结果；file 模式 = 该文件符号大纲 + 调入/调出文件。查不到报错，不编结果。params: name, symbol(裸名|限定名|id), file", "name,symbol,file")
-    // ── 成员级索引的查询工具面（只读）──
-    addTool("index_search", "符号模糊搜索：按名字/限定名找符号（名字精确相等 > 限定名相等 > 前缀 > 子串 > 子序列），每条带稳定 id、qual、位置、签名与 score；拿不准全名时先用它，再把 id 或 qual 交给 index_query / index_refs / index_impact。params: name, pattern, kind, lang, limit, file", "name,pattern,kind,lang,limit,file")
-    addTool("index_grep", "工作区文本搜索（定字符串，不是正则）：返回 file:line:col、行文本与上下文行；扫描范围与索引器同源，不依赖索引。params: name, pattern, ignoreCase, limit, context, glob", "name,pattern,ignoreCase,limit,context,glob")
-    addTool("index_refs", "引用点：解析到某符号定义的每一个调用点（位置、接收者、确信度、所在函数）。改签名前用它找全要动的地方。params: name, symbol(裸名|限定名|id)", "name,symbol")
-    addTool("index_impact", "影响面：沿确定的调用边反向求传递闭包——这个符号改了哪些符号跟着坏（带距离），并按文件汇总；词法级结果，不是编译器闭包。params: name, symbol(裸名|限定名|id), depth", "name,symbol,depth")
-    addTool("index_outline", "文件大纲：一个文件里的全部符号（种类、qual、位置、行范围、签名、可见性）+ 调入/调出文件。读陌生文件前先看它。params: name, file", "name,file")
-    // 置信度工具正名 dendro_*（品牌升级：置信度模块 → Dendro）；旧名保留为别名，将移除——与 MCP 清单同一批名字
-    addTool("dendro_gen", "置信度生成：前置自愈索引（过期先重建并披露）→ 结构性疑点确定性度量 → 持久化 confidence.json。params: name, format(text|json|llm), no_ast, db", "name,format,no_ast,db")
-    addTool("dendro_query", "置信度快照查询：只读持久化 confidence.json 绝不重算（缺席报错，提示先 dendro_gen）；过滤 file/symbol/kind/weight/top；回执恒带快照元信息。params: name, file, symbol, kind, weight, top", "name,file,symbol,kind,weight,top")
-    addToolDeprecated("confidence_gen", "置信度生成（旧名别名，将移除 → dendro_gen）。params: name, format(text|json|llm), no_ast, db", "name,format,no_ast,db", "dendro_gen")
-    addToolDeprecated("confidence_query", "置信度快照查询（旧名别名，将移除 → dendro_query）。params: name, file, symbol, kind, weight, top", "name,file,symbol,kind,weight,top", "dendro_query")
-    // ⚠️ 这一条与 MCP schema（mcp.cj 的 render）共用同一份参数面：
-    // target=check + artifact=arch|index 三处（schema / 处理器 / 本清单）必须同步，
-    // playbook（skill graph 的工具形态映射）教的就是 render(target=check, artifact=…)。
-    // cli_test.cj 的 testToolManifestAndMcpSchemaParamsAgreeOnSharedTools
-    // 把两份清单的同名工具参数集钉住——漏补 artifact 就是那次漂移的形状。
-    addTool("render", "渲染交付物：持久化 payload → 单文件交互 HTML（落盘，回执带路径与复用/新绘判定，不带 HTML 全文）。target=arch|index|check；target=check 时必须同时给 artifact=arch|index（只探测产物存在性，绝不自愈重建——图谱生成工作流靠它验证产物）；confidence=true 时 index 叠加置信度数据；force=true 强制重绘。params: name, target, artifact, confidence, force", "name,target,artifact,confidence,force")
-    // ── 改名期兼容：旧 codegraph_*（patch 两工具除外）保留为别名，将移除 ──
-    addToolDeprecated("codegraph_overview", "代码图谱概览（文件/符号/引用边统计）（旧名别名，将移除——新面用 index_overview / index_gen）。params: name", "name", "index_overview")
-    // codegraph_tree 的 depth：MCP schema 与处理器（clamp 后真的进入输出，M16）
-    // 都支持「目录深度，默认 6」，manifest 同步声明（cli_test 对账钉住）。
-    addToolDeprecated("codegraph_tree", "索引关系树 / 全量图 JSON（文件+import边+引用边）（旧名别名，将移除——新面用 index_gen / index_query）。params: name, depth（目录深度，默认 6）", "name,depth", "index_query")
-    addToolDeprecated("codegraph_symbol", "符号定位：定义处 + 词法引用（旧名别名，将移除——新面用 index_query）。params: name, symbol", "name,symbol", "index_query")
-    addToolDeprecated("codegraph_impact", "影响面：改这个符号会波及哪些文件与符号（词法文件级粒度）（旧名别名，将移除）。params: name, symbol", "name,symbol", "index_query")
-    addToolDeprecated("codegraph_arch", "技术架构图：模块分层依赖（Canvas 交互 HTML / mermaid / dot / json）（旧名别名，将移除——新面用 arch_gen / render）。params: name, format", "name,format", "arch_gen")
-    addTool("dendro_patch_confidence", "补丁级置信度 Layer 1：S1..S10 信号 + uncertain 待办清单（配合 skill 做 Layer 2 复核）。params: name, patch_path", "name,patch_path")
-    addTool("dendro_patch_merge", "补丁级置信度 Layer 3：合并 algorithm+agent 输出。params: algorithm_json, agent_json", "algorithm_json,agent_json")
-    addToolDeprecated("codegraph_patch_confidence", "补丁级置信度 Layer 1（旧名别名，将移除 → dendro_patch_confidence）。params: name, patch_path", "name,patch_path", "dendro_patch_confidence")
-    addToolDeprecated("codegraph_patch_merge", "补丁级置信度 Layer 3（旧名别名，将移除 → dendro_patch_merge）。params: algorithm_json, agent_json", "algorithm_json,agent_json", "dendro_patch_merge")
-    addToolDeprecated("codegraph_confidence", "代码置信度报告：结构性疑点（孤儿/占位/吞错/魔法数/重复体）。被动能力，仅显式调用时分析（旧名别名，将移除——新面用 dendro_gen / dendro_query）。params: name, format(json|text|llm)", "name,format", "dendro_gen")
+    addCliAlias("get_milestones", "列出全部里程碑及其 git 感知进度", "", [])
+    addCliAlias("git_commit", "提交项目的全部未提交改动。params: name, message", "name,message", ["name", "message"])
+    addCliAlias("git_pull_push", "对项目执行 git pull（--ff-only）或 push。params: name, op(pull|push)", "name,op", ["name", "op"])
+    addCliAlias("milestone_done", "把里程碑标记为达成。params: project, name", "project,name", ["project", "name"])
 
     let o = Json.obj()
     Json.set(o, "tools", JArr(arr))
-    // ⚠️ 这句 note 本身也被 `testAgentToolsManifestCarriesNoDeadEndpoint` 扫。
-    // 第一版这里写的是「……没有 HTTP 服务」—— 用一句免责声明安抚读者，
-    // 却被自己那条「全文不含 HTTP」的红线当场抓住：这正是它该干的活。
-    // 正确的做法是**根本不提那个词**，直接说清现在有什么。
     Json.set(o, "note", Json.of(
         "引擎为 AI 无关内核；以上工具只声明能力与参数，怎么调用由调用方决定"
         + "（客户端工具循环或 MCP 宿主）。本清单不含任何端点地址 —— "
         + "传输层只有 CLI 子进程与 MCP(stdio)。"))
+    return o
+}
+
+/// 客户端 / 外部 agent 的运行时能力探测：传输面、图谱生成框架、公开索引与完整工具表。
+public func agentCapabilities(): JsonValue {
+    let o = Json.obj()
+    Json.set(o, "engine", Json.of("cambium"))
+    Json.set(o, "transports", jsonStrArray(ArrayList<String>(["cli", "mcp-stdio"])))
+    let graph = Json.obj()
+    Json.set(graph, "targets", jsonStrArray(ArrayList<String>(["codegraph", "architecture"])))
+    Json.set(graph, "codegraphModes", jsonStrArray(ArrayList<String>(["basic", "confidence-evaluation"])))
+    Json.set(graph, "confidenceEvaluationBundle", jsonStrArray(ArrayList<String>(["confidence", "ocr", "patch"])))
+    Json.set(o, "graphFramework", graph)
+    Json.set(o, "indexPublic", Json.of(true))
+    let visible = ArrayList<JsonValue>()
+    let deprecated = ArrayList<JsonValue>()
+    for (t in Json.arrAt(mcpToolList(), "tools")) {
+        if (Json.boolAt(t, "deprecated", false)) {
+            deprecated.add(t)
+        } else {
+            visible.add(t)
+        }
+    }
+    Json.set(o, "tools", JArr(visible))
+    Json.set(o, "deprecatedAliases", JArr(deprecated))
     return o
 }
 
