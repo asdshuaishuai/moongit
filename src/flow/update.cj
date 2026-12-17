@@ -14,6 +14,7 @@ public class UpdateOptions {
     public var docs: String = ""  // "" | readme | agent
     public var dryRun: Bool = false
     public var skipDocs: Bool = false
+    public var pull: Bool = true
     public var source: String = "cli"
     public var notes: ArrayList<String> = ArrayList<String>()
 
@@ -28,7 +29,7 @@ public class UpdateResult {
     public let provider: String
     public let branchCount: Int64
     /// 本轮真正新记录的提交数（journal / 文案口径）。
-    /// 不是各分支基线规模之和 —— 那个量在无新提交时会退化成整份基线重放。
+    /// 不是各分支基线规模加总 —— 那个量在无新提交时会退化成整份基线重放。
     public let commitCount: Int64
     /// 仓库真实分支数。None = 读不出来 / 非 git 项目，
     /// 与 branchCount（= 建立了基线的分支数）**不是**同一个口径。
@@ -37,11 +38,13 @@ public class UpdateResult {
     public let journalEntry: JsonValue
     public let facts: RepoFacts
     public let at: String
+    public let pull: JsonValue
 
     public init(
         ok: Bool, mode: String, projectId: String, projectName: String, provider: String,
         branchCount: Int64, commitCount: Int64, repoBranchCount: Option<Int64>,
         docChanges: ArrayList<(String, Bool, Bool, String, String)>, journalEntry: JsonValue, facts: RepoFacts, at: String,
+        pull: JsonValue,
     ) {
         this.ok = ok
         this.mode = mode
@@ -55,7 +58,41 @@ public class UpdateResult {
         this.journalEntry = journalEntry
         this.facts = facts
         this.at = at
+        this.pull = pull
     }
+}
+
+/// 更新前的 git pull：有 upstream 才拉，失败即中止；无 upstream / 非 git 仓库如实跳过。
+/// 返回对象恒发 attempted / ok / skipped / output，客户端可区分「拉过了」与「没拉」。
+public func pullForUpdate(root: String): JsonValue {
+    let inside = gitTry(root, ["rev-parse", "--is-inside-work-tree"])
+    if (!inside.ok()) {
+        let o = Json.obj()
+        Json.set(o, "attempted", Json.of(false))
+        Json.set(o, "ok", Json.of(true))
+        Json.set(o, "skipped", Json.of("not-git"))
+        Json.set(o, "output", Json.of(""))
+        return o
+    }
+    let upstream = gitTry(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if (!upstream.ok()) {
+        let o = Json.obj()
+        Json.set(o, "attempted", Json.of(false))
+        Json.set(o, "ok", Json.of(true))
+        Json.set(o, "skipped", Json.of("no-upstream"))
+        Json.set(o, "output", Json.of(""))
+        return o
+    }
+    let pulled = runGitOp(root, "pull", "")
+    if (!pulled.ok) {
+        throw DgError.git("git pull --ff-only 失败：${pulled.output}")
+    }
+    let o = Json.obj()
+    Json.set(o, "attempted", Json.of(true))
+    Json.set(o, "ok", Json.of(true))
+    Json.set(o, "skipped", Json.of(""))
+    Json.set(o, "output", Json.of(pulled.output))
+    return o
 }
 
 /// 候选分支集合：已追踪 ∪ 当前 ∪ 默认 ∪ 最近活跃
@@ -136,6 +173,14 @@ public func runUpdate(project: ProjectEntry, config: Config, opts: UpdateOptions
 
     return withLock(lockFile, 600000, { =>
         Log.step("采集仓库事实：${project.name}")
+        let pull = if (opts.pull) { pullForUpdate(project.path) } else {
+            let o = Json.obj()
+            Json.set(o, "attempted", Json.of(false))
+            Json.set(o, "ok", Json.of(true))
+            Json.set(o, "skipped", Json.of("disabled"))
+            Json.set(o, "output", Json.of(""))
+            o
+        }
         let facts = collectFacts(project.path, project.kind, config, 30, false)
         var progress = readProgress(project.id)
         Json.set(progress, "projectId", Json.of(project.id))
@@ -161,6 +206,7 @@ public func runUpdate(project: ProjectEntry, config: Config, opts: UpdateOptions
         Json.set(entry, "branch", Json.of(if (facts.currentBranch.size > 0) { facts.currentBranch } else { facts.defaultBranch }))
         Json.set(entry, "mode", Json.of(opts.mode))
         Json.set(entry, "source", Json.of(opts.source))
+        Json.set(entry, "pull", pull)
         Json.set(entry, "provider", Json.of(provider))
         Json.set(entry, "commitCount", Json.of(newCommits))
         // commitCount 的口径必须**自述**。deep 路径的同一个键装的是
@@ -427,7 +473,7 @@ public func runUpdate(project: ProjectEntry, config: Config, opts: UpdateOptions
 
         return UpdateResult(
             true, opts.mode, project.id, project.name, provider,
-            branchCount, newCommits, repoBranchCount, docChanges, entry, facts, startedAt,
+            branchCount, newCommits, repoBranchCount, docChanges, entry, facts, startedAt, pull,
         )
     })
 }
@@ -437,6 +483,7 @@ public func runTrack(project: ProjectEntry, config: Config, source: String): Upd
     let opts = UpdateOptions()
     opts.mode = "track"
     opts.skipDocs = true
+    opts.pull = false
     opts.source = source
     return runUpdate(project, config, opts)
 }
@@ -1095,6 +1142,50 @@ func testUpdatePrechecksAllDocTargetsBeforeWritingAny(): Unit {
     removePathIfExists(base)
     removePathIfExists(deepgitPath(["store", pid]))
     // 复位必须排在所有 deepgitPath(...) 之后：提前复位会让上面的清理打到真实 store
+    exitTestHome()
+    removePathIfExists(testHome)
+}
+
+@Test
+func testPullForUpdateSkipsNoUpstreamAndFastForwardsWhenPresent(): Unit {
+    let base = "/tmp/deepgit-pull-${nowMillis()}"
+    let testHome = base + "-home"
+    let remote = base + "-remote.git"
+    let other = base + "-other"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["config", "user.name", "t"], false)
+    gitRun(base, ["config", "user.email", "t@t"], false)
+    writeFileAtomic(base + "/a.txt", "a")
+    gitRun(base, ["add", "."], false)
+    gitRun(base, ["commit", "-m", "feat: init"], false)
+
+    let noUpstream = pullForUpdate(base)
+    @Assert(!Json.boolAt(noUpstream, "attempted", true))
+    @Assert(Json.strAt(noUpstream, "skipped", "") == "no-upstream")
+
+    ensureDir(remote)
+    gitRun(remote, ["init", "-q", "--bare"], false)
+    gitRun(base, ["remote", "add", "origin", remote], false)
+    gitRun(base, ["push", "-q", "-u", "origin", "main"], false)
+    gitRun(base, ["clone", "-q", remote, other], false)
+    gitRun(other, ["config", "user.name", "t"], false)
+    gitRun(other, ["config", "user.email", "t@t"], false)
+    writeFileAtomic(other + "/remote.txt", "remote")
+    gitRun(other, ["add", "."], false)
+    gitRun(other, ["commit", "-m", "feat: remote"], false)
+    gitRun(other, ["push", "-q"], false)
+
+    let pulled = pullForUpdate(base)
+    @Assert(Json.boolAt(pulled, "attempted", false))
+    @Assert(Json.boolAt(pulled, "ok", false))
+    @Assert(fileExists(base + "/remote.txt"))
+
+    removePathIfExists(base)
+    removePathIfExists(remote)
+    removePathIfExists(other)
     exitTestHome()
     removePathIfExists(testHome)
 }

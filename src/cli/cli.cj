@@ -241,7 +241,7 @@ let VALUE_FLAGS: Array<String> = [
     // index search / grep / impact（成员级索引）：--depth / --limit / --file / --kind 复用上面的
     "--lang", "--context", "--glob",
     // skill graph：目标与可选置信度评估包
-    "--target", "--confidence-evaluation",
+    "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（捆绑的 OpenCodeReview 委托模式）：这些参数原样转发给 sidecar，
     // 仍然是引擎的参数空间（未知 flag 必须被拦下），只是消费方在子进程里。
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
@@ -279,7 +279,7 @@ let KNOWN_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）
     "--lang", "--context", "--glob", "--ignore-case", "-i",
-    "--target", "--confidence-evaluation",
+    "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（OCR 委托模式）：带值参数见 VALUE_FLAGS；这里补齐短别名与助记
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
     "--background", "-b", "--background-file", "-B", "--max-git-procs", "-f",
@@ -4699,9 +4699,8 @@ func printHelp(): Unit {
         printOut("  scan [root...] [--depth N] [--git-only]  Discover and register projects (--git-only skips non-git dirs)")
         printOut("  status [project]         Show progress status (writes nothing)")
         printOut("  track [project]          Progress snapshot: record only, never touch docs (for hooks)")
-        printOut("  update [project] [--docs S] [--dry-run]  Shallow update: record branch progress + refresh")
-        printOut("                           managed doc sections (S = all|readme|agent, default all)")
-        printOut("  deep [project] [--scope S]   Deep update: rewrite overview/architecture/commands/history")
+        printOut("  update [project] [--docs S] [--dry-run]  Shallow update: git pull + progress snapshot; docs only with --docs")
+        printOut("  deep [project] [--scope S] [--agent-plan F]  Deep update: git pull + sync README/AGENTS/CLAUDE; optional agent region plan")
         printOut("  journal [project] [--branch B]  View the progress log")
         printOut("  git <pull|push|commit|stash|unstash|fetch> [project] [--message M]")
         printOut("  hook <install|uninstall|status> [project]  Manage the post-commit hook")
@@ -4779,9 +4778,9 @@ func printHelp(): Unit {
     printOut("  scan [根目录...] [--depth N] [--git-only]  扫描发现项目并注册（--git-only 跳过非 git 目录）")
     printOut("  status [项目]            查看项目进度现状（不写任何文件）")
     printOut("  track [项目]             进度快照：只记录，不改文档（钩子用）")
-    printOut("  update [项目] [--docs S] [--dry-run]  浅更新：记录各分支进度 + 刷新文档进度区域")
+    printOut("  update [项目] [--docs S] [--dry-run]  浅更新：git pull + 进度快照；只有显式 --docs 才写文档")
     printOut("                           （S = all|readme|agent，默认 all）")
-    printOut("  deep [项目] [--scope S]   深度更新：重写 overview/architecture/commands/history")
+    printOut("  deep [项目] [--scope S] [--agent-plan F]   深度更新：git pull + 同步 README/AGENTS/CLAUDE；可带 agent 区域计划")
     printOut("  journal [项目] [--branch B]  查看进度日志")
     printOut("  git <pull|push|commit|stash|unstash|fetch> [项目] [--message M]")
     printOut("  hook <install|uninstall|status> [项目]  管理 post-commit 钩子")
@@ -5562,6 +5561,7 @@ func cmdUpdate(rest: ArrayList<String>, ctx: CliContext): Int64 {
             let opts = UpdateOptions()
             opts.mode = "shallow"
             opts.docs = docs
+            opts.skipDocs = docs.isEmpty()
             opts.dryRun = dryRun
             opts.source = "cli"
             opts.notes = notes
@@ -5617,6 +5617,11 @@ func cmdDeep(rest: ArrayList<String>, ctx: CliContext): Int64 {
         throw DgError.usage(T("--scope must be all | readme | agent", "--scope 只能是 all | readme | agent"))
     }
     let dryRun = hasFlag(rest, "--dry-run")
+    var agentPlan = ""
+    match (flagValue(rest, "--agent-plan")) {
+        case Some(p) => agentPlan = expandHome(p)
+        case None => ()
+    }
     var failed = false
     let results = ArrayList<JsonValue>()
     for (p in targets) {
@@ -5624,6 +5629,7 @@ func cmdDeep(rest: ArrayList<String>, ctx: CliContext): Int64 {
             let opts = DeepOptions()
             opts.scope = scope
             opts.dryRun = dryRun
+            opts.agentPlan = agentPlan
             opts.source = "cli"
             let result = runDeep(p, config, opts)
             if (ctx.json) {
@@ -5702,6 +5708,7 @@ func updateResultToJson(r: UpdateResult): JsonValue {
     }
     Json.set(o, "docs", JArr(docs))
     Json.set(o, "journalEntry", r.journalEntry)
+    Json.set(o, "pull", r.pull)
     Json.set(o, "at", Json.of(r.at))
     return o
 }
@@ -5737,6 +5744,7 @@ func deepResultToJson(r: DeepResult): JsonValue {
     }
     Json.set(o, "docs", JArr(docs))
     Json.set(o, "journalEntry", r.journalEntry)
+    Json.set(o, "pull", r.pull)
     Json.set(o, "at", Json.of(r.at))
     return o
 }

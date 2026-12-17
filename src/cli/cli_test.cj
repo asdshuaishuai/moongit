@@ -12,6 +12,34 @@ import cambium.kernel.*
 import cambium.util.*
 import cambium.dendro.*
 
+@Test
+func testUpdateCliDefaultsToPullAndNoDocs(): Unit {
+    let base = "/tmp/deepgit-update-cli-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    try {
+        gitRun(base, ["init", "-b", "main"], false)
+        gitRun(base, ["config", "user.name", "t"], false)
+        gitRun(base, ["config", "user.email", "t@t"], false)
+        writeFileAtomic(base + "/a.txt", "a")
+        gitRun(base, ["add", "."], false)
+        gitRun(base, ["commit", "-m", "feat: init"], false)
+        let (_, added) = addProject(base, "p", ArrayList<String>(), testHome)
+        @Assert(added)
+        let ctx = CliContext(ArrayList<String>(["update", "p"]))
+        let rc = cmdUpdate(ArrayList<String>(["p"]), ctx)
+        @Assert(rc == 0)
+        // 浅更新默认只拉取 + 记进度；没有 --docs 时不得新建 README。
+        @Assert(!fileExists(base + "/README.md"))
+    } finally {
+        exitTestHome()
+        removePathIfExists(base)
+        removePathIfExists(testHome)
+    }
+}
+
 // ------------------------------ 测试 ------------------------------
 
 @Test

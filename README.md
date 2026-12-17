@@ -9,8 +9,8 @@ AI 开发时代，最容易丢失的不是代码，而是**进度和文档**—�
 Cambium Engine 用 git 自己的历史回答这两个问题：
 
 - **记录进度现状（按分支）**：每个分支做到哪、停滞多久、是否已合并，存进全局进度库。
-- **浅更新文档**：把各分支进度写进 `README.md` / `AGENTS.md` / `CLAUDE.md` 的**托管区域**。
-- **深度更新文档**（手动触发）：基于全量历史重写 `overview` / `architecture` / `commands` / `history` 章节。
+- **浅更新**：`git pull --ff-only` + 进度快照；默认不改写文档，显式 `--docs` 才写托管区域。
+- **深度更新文档**（手动触发）：先 pull，再基于全量历史同步 README / 既有 AGENTS / CLAUDE；agent 可通过 `--agent-plan` 提供托管区域内容，引擎负责校验、备份与写入。
 
 > 文档更新只改写 Cambium 自己标记的区域，**其余内容逐字节保留**；写入前自动备份。
 
@@ -448,8 +448,8 @@ cambium remove <项目> [--purge]    取消注册
 cambium scan [根目录...] [--depth N]
 cambium status [项目]              查看进度现状（只读，不写任何文件）
 cambium track [项目]               进度快照：只写进度库，不改文档（钩子用）
-cambium update [项目] [--docs S]   浅更新：记录分支进度 + 刷新文档
-cambium deep [项目] [--scope S]    深度更新：重写文档章节
+cambium update [项目] [--docs S]   浅更新：git pull + 进度快照；显式 --docs 才写文档
+cambium deep [项目] [--scope S] [--agent-plan F]  深度更新：pull + 同步文档；可带 agent 区域计划
 cambium journal [项目] [--branch B]
 cambium git <pull|push|commit|stash|unstash|fetch> [项目]
                                   面板级 git 操作（无破坏性命令）--message M 传提交信息
@@ -638,7 +638,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
   `testExecCaptureTerminatesTimedOutProcess`、`testExecCaptureTimeoutIsATotalBoundNotPerPhase`
   ——`/bin/sh` 是 dash，不认 `exec -a`；`testDocWriteFailureStillPersistsProgressToStore`
   ——没有 `chflags uchg`，「把文件锁成只读再写」这个前提造不出来（文档照常写成，
-  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 787/790；macOS 上未实跑。
+  拿不到 `DOC_WRITE_FAILED`）。本轮在 Linux 上实跑 790/793；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可

@@ -14,6 +14,8 @@ public class DeepOptions {
     public var dryRun: Bool = false
     public var source: String = "cli"
     public var notes: ArrayList<String> = ArrayList<String>()
+    /** agent 生成的托管区域计划；空串 = 规则引擎确定性生成。 */
+    public var agentPlan: String = ""
 
     public init() {}
 }
@@ -28,11 +30,12 @@ public class DeepResult {
     public let journalEntry: JsonValue
     public let facts: RepoFacts
     public let at: String
+    public let pull: JsonValue
 
     public init(
         ok: Bool, projectId: String, projectName: String, provider: String,
         highlights: ArrayList<String>, docChanges: ArrayList<(String, Bool, Bool, String, String)>,
-        journalEntry: JsonValue, facts: RepoFacts, at: String,
+        journalEntry: JsonValue, facts: RepoFacts, at: String, pull: JsonValue,
     ) {
         this.ok = ok
         this.projectId = projectId
@@ -43,6 +46,7 @@ public class DeepResult {
         this.journalEntry = journalEntry
         this.facts = facts
         this.at = at
+        this.pull = pull
     }
 }
 
@@ -78,6 +82,7 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
 
     return withLock(lockFile, 900000, { =>
         Log.step("深度采集仓库全量事实：${project.name}")
+        let pull = pullForUpdate(project.path)
         let facts = collectFacts(project.path, project.kind, config, 60, true)
         var progress = readProgress(project.id)
         Json.set(progress, "projectId", Json.of(project.id))
@@ -117,7 +122,7 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
         )
 
         // 组装目标文档
-        let targets = ArrayList<(String, ArrayList<(String, String)>, String)>()
+        var targets = ArrayList<(String, ArrayList<(String, String)>, String)>()
         var hasReadme = false
         for (f in facts.docsPresent) {
             if (f.toAsciiLower() == "readme.md") {
@@ -152,6 +157,46 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
 
         if (targets.size == 0) {
             Log.warn("没有找到可更新的文档（README.md / AGENTS.md / CLAUDE.md）")
+        }
+
+        // agent 计划只覆盖托管区域；文件清单、模板、备份与写入仍由引擎控制。
+        if (!opts.agentPlan.isEmpty()) {
+            let raw = readFileText(opts.agentPlan).getOrThrow()
+            let root = Json.parse(raw).getOrThrow()
+            let files = Json.asObj(Json.getOr(root, "files")).getOrThrow()
+            let planned = ArrayList<(String, ArrayList<(String, String)>, String)>()
+            for ((file, regions, template) in targets) {
+                var chosen = regions
+                for (pair in files) {
+                    if (pair[0] == file) {
+                        match (Json.asObj(pair[1])) {
+                            case Some(o) =>
+                                let allowed = if (file == "README.md") {
+                                    ["overview", "progress", "history"]
+                                } else {
+                                    ["overview", "architecture", "commands", "progress"]
+                                }
+                                let overrideRegions = ArrayList<(String, String)>()
+                                for (name in allowed) {
+                                    for (field in o) {
+                                        if (field[0] == name) {
+                                            match (Json.asStr(field[1])) {
+                                                case Some(text) => if (!text.isEmpty()) { overrideRegions.add((name, text)) }
+                                                case None => ()
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                                if (overrideRegions.size > 0) { chosen = overrideRegions }
+                            case None => ()
+                        }
+                        break
+                    }
+                }
+                planned.add((file, chosen, template))
+            }
+            targets = planned
         }
 
         // ⚠️ 写任何文件之前，先把**全部**目标预检一遍（与 runUpdate 同理）。
@@ -209,6 +254,7 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
         Json.set(entry, "branch", Json.of(if (facts.currentBranch.size > 0) { facts.currentBranch } else { "" }))
         Json.set(entry, "mode", Json.of("deep"))
         Json.set(entry, "source", Json.of(opts.source))
+        Json.set(entry, "pull", pull)
         Json.set(entry, "provider", Json.of(provider))
         Json.set(entry, "commitCount", Json.of(facts.commitCount))
         // 口径自述：deep 这里装的是**仓库提交总数**（rev-list --count HEAD，无上限），
@@ -308,7 +354,7 @@ public func runDeep(project: ProjectEntry, config: Config, opts: DeepOptions): D
 
         return DeepResult(
             true, project.id, project.name, provider,
-            highlights, docChanges, entry, facts, startedAt,
+            highlights, docChanges, entry, facts, startedAt, pull,
         )
     })
 }
@@ -394,6 +440,40 @@ func testRunDeepOnRealRepo(): Unit {
     // 复位必须排在所有 deepgitPath(...) 之后：提前复位会让上面的清理打到真实 store
     exitTestHome()
     removePathIfExists(testHome)
+}
+
+@Test
+func testRunDeepAppliesAgentPlanOnlyInsideManagedRegions(): Unit {
+    let base = "/tmp/deepgit-deep-agent-${nowMillis()}"
+    let testHome = base + "-home"
+    let planPath = base + "-plan.json"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(base)
+    try {
+        gitRun(base, ["init", "-b", "main"], false)
+        writeFileAtomic(base + "/README.md", "# proj\n\n用户手写开头\n")
+        gitRun(base, ["add", "."], false)
+        gitRun(base, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "feat: initial"], false)
+        writeFileAtomic(planPath, "{\"files\":{\"README.md\":{\"overview\":\"AGENT_OVERVIEW\",\"progress\":\"AGENT_PROGRESS\",\"history\":\"AGENT_HISTORY\"}}}")
+        let pid = projectIdFor(base)
+        let project = ProjectEntry(pid, basename(base), base, "git", "", nowIso(), ArrayList<String>(), false)
+        let opts = DeepOptions()
+        opts.agentPlan = planPath
+        let result = runDeep(project, Config.defaults(), opts)
+        @Assert(result.ok)
+        let readme = readFileTextOr(base + "/README.md", "")
+        @Assert(readme.contains("用户手写开头"))
+        @Assert(readme.contains("AGENT_OVERVIEW"))
+        @Assert(readme.contains("AGENT_PROGRESS"))
+        @Assert(readme.contains("AGENT_HISTORY"))
+        @Assert(readme.contains("deepgit:begin overview"))
+    } finally {
+        removePathIfExists(base)
+        removePathIfExists(planPath)
+        exitTestHome()
+        removePathIfExists(testHome)
+    }
 }
 
 @Test

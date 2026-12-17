@@ -405,7 +405,7 @@ public func mcpCallTool(name: String, args: JsonValue): JsonValue {
                 // schema 里 name 已改成必填，但模型仍可能传 "" ——
                 // 两道都要有：schema 是给模型看的提示，处理器才是闸门。
                 if (refs.trimAscii().isEmpty()) {
-                    return mcpErr("run_shallow_update 需要 name（单个项目名或 ID）。留空会改写**每一个**已注册项目的文档托管区域，所以这里不接受空值——要更新整个项目群请显式传 name=\"*\"。")
+                    return mcpErr("run_shallow_update 需要 name（单个项目名或 ID）。留空会批量更新**每一个**已注册项目的进度，所以这里不接受空值——要更新整个项目群请显式传 name=\"*\"。")
                 }
                 let targets = ArrayList<ProjectEntry>()
                 if (refs.trimAscii() == ALL_PROJECTS_SENTINEL) {
@@ -432,6 +432,7 @@ public func mcpCallTool(name: String, args: JsonValue): JsonValue {
                 for (p in targets) {
                     let opts = UpdateOptions()
                     opts.mode = "shallow"
+                    opts.skipDocs = true
                     opts.source = "mcp"
                     try {
                         let r = runUpdate(p, config, opts)

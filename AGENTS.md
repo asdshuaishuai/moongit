@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 790 项测试（graph 82 / kernel 261 / flow 95 / util 101 / cli 134 / dendro 117）
-                    # Linux 上恰好 3 条环境性红（787/790），见不变量 148
+cjpm test           # 793 项测试（graph 82 / kernel 261 / flow 97 / util 101 / cli 135 / dendro 117）
+                    # Linux 上恰好 3 条环境性红（790/793），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3161,7 +3161,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 3 条环境性红用例**（夹具依赖 macOS / bash 的行为，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 787/790。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 790/793。明细与处置见不变量 148。
 - **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
   卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
   验收前不要并行跑两套；单独重跑即绿。预检本身的这个薄弱点记在 `docs/ROADMAP.md`。
@@ -3426,7 +3426,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 三条红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **787/790、红的恰好是这 3 条**——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **790/793、红的恰好是这 3 条**——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。
@@ -3861,3 +3861,17 @@ home 目录与临时目录。
 - 判据：`testSkillGraphTargetsSeparateBasicEnhancedAndArchitecture`（基础版无 Dendro/OCR/patch；
   增强版含完整评估包；架构版无 index/Dendro/OCR/patch）、`testAgentToolsManifestCoversMcpRegistry`、
   `testAgentCapabilitiesSurface`。负控：忽略 target/confidenceEvaluation、manifest 手抄清单、默认暴露废弃别名，均须真红。
+
+### 不变量 165 · 浅更新只拉取 + 记进度；深更新才同步文档，agent 计划不能越权
+
+用户 2026-12-17 定稿：「浅更新是常规 git 拉取；深度更新是拉取的同时同步 README 和 agent 文档；
+AI 主要用于深度更新」。引擎仍 AI 无关，agent 只提供托管区域内容，写入与备份由引擎控制。
+
+- `update` 默认先 `git pull --ff-only`（有 upstream 才拉；无 upstream 如实跳过），再记进度；
+  **默认不写文档**。`--docs all|readme|agent` 是显式兼容出口。`track` 永不 pull。
+- `deep` 先 pull，再同步 README 与已存在的 AGENTS/AGENT/CLAUDE；`--agent-plan <json>` 只覆盖
+  `files.<file>.<region>`，文件清单、模板、标记校验、备份、锁与原子写入仍由引擎负责。
+- update/deep 回执恒发 `pull:{attempted,ok,skipped,output}`；失败 pull 中止，绝不拿旧事实继续写文档。
+- 判据：`testPullForUpdateSkipsNoUpstreamAndFastForwardsWhenPresent`、
+  `testUpdateCliDefaultsToPullAndNoDocs`、`testRunDeepAppliesAgentPlanOnlyInsideManagedRegions`。
+  负控：把 CLI 的 `skipDocs = docs.isEmpty()` 改成恒 false，浅更新判据真红。
