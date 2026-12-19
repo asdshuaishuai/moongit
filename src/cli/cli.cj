@@ -350,12 +350,146 @@ func validateValueFlags(args: ArrayList<String>): Unit {
     }
 }
 
+/// `git log <project> --json [--limit N]`：只读提交历史（客户端 Git Tree 子组件数据源）。
+/// 契约字段：project / ok / branch / branches[{name,current,head}] / commits[{hash,short,author,date,subject,parents[],refs[]}] / truncated。
+/// 父提交与 refs 直接取 git 原始输出，不推断、不伪造；空仓库返回 ok=true + 空 commits。
+func gitLogPayload(p: ProjectEntry, limit: Int64): JsonValue {
+    let o = Json.obj()
+    Json.set(o, "project", Json.of(p.name))
+    let inside = gitTry(p.path, ["rev-parse", "--is-inside-work-tree"])
+    if (!inside.ok() || inside.stdout.trimAscii() != "true") {
+        Json.set(o, "ok", Json.of(false))
+        Json.set(o, "branch", Json.of(""))
+        Json.set(o, "branches", JArr(ArrayList<JsonValue>()))
+        Json.set(o, "commits", JArr(ArrayList<JsonValue>()))
+        Json.set(o, "truncated", Json.of(false))
+        return o
+    }
+    let cur = currentBranch(p.path)
+    Json.set(o, "ok", Json.of(true))
+    Json.set(o, "branch", Json.of(cur))
+    let brArr = ArrayList<JsonValue>()
+    for (b in listBranches(p.path)) {
+        let bo = Json.obj()
+        Json.set(bo, "name", Json.of(b.name))
+        Json.set(bo, "current", Json.of(b.name == cur))
+        Json.set(bo, "head", Json.of(shortSha(b.head)))
+        brArr.add(bo)
+    }
+    Json.set(o, "branches", JArr(brArr))
+    let commitArr = ArrayList<JsonValue>()
+    var truncated = false
+    let head = gitTry(p.path, ["rev-parse", "--verify", "HEAD"])
+    if (head.ok()) {
+        // 字段分隔 NUL（%x00）+ -z 记录终止；与 logCommits 同款 7 字段预算
+        let fmt = "%H%x00%h%x00%an%x00%aI%x00%s%x00%P%x00%D"
+        let r = gitTry(p.path, ["log", "-z", "--all", "--date-order", "--format=${fmt}", "-n", "${limit + 1}"])
+        if (r.ok()) {
+            let parts = r.stdout.split("\u{0}")
+            var i: Int64 = 0
+            var added: Int64 = 0
+            while (i + 7 <= parts.size) {
+                let sha = parts[i].trimAscii()
+                if (!sha.isEmpty()) {
+                    if (added >= limit) {
+                        truncated = true
+                        break
+                    }
+                    let co = Json.obj()
+                    Json.set(co, "hash", Json.of(sha))
+                    Json.set(co, "short", Json.of(parts[i + 1].trimAscii()))
+                    Json.set(co, "author", Json.of(parts[i + 2].trimAscii()))
+                    Json.set(co, "date", Json.of(parts[i + 3].trimAscii()))
+                    Json.set(co, "subject", Json.of(parts[i + 4].trimAscii()))
+                    let parents = ArrayList<JsonValue>()
+                    let pstr = parts[i + 5].trimAscii()
+                    if (!pstr.isEmpty()) {
+                        for (pw in pstr.split(" ")) {
+                            let t = pw.trimAscii()
+                            if (!t.isEmpty()) {
+                                parents.add(Json.of(t))
+                            }
+                        }
+                    }
+                    Json.set(co, "parents", JArr(parents))
+                    let refs = ArrayList<JsonValue>()
+                    let dstr = parts[i + 6].trimAscii()
+                    if (!dstr.isEmpty()) {
+                        for (rw in dstr.split(",")) {
+                            let t = rw.trimAscii()
+                            if (!t.isEmpty()) {
+                                refs.add(Json.of(t))
+                            }
+                        }
+                    }
+                    Json.set(co, "refs", JArr(refs))
+                    commitArr.add(co)
+                    added += 1
+                }
+                i += 7
+            }
+        }
+    }
+    Json.set(o, "commits", JArr(commitArr))
+    Json.set(o, "truncated", Json.of(truncated))
+    return o
+}
+
+func cmdGitLog(rest: ArrayList<String>, ctx: CliContext): Int64 {
+    var limit: Int64 = 50
+    match (flagValue(rest, "--limit")) {
+        case Some(v) =>
+            limit = parseIntStrict(v, "--limit")
+            if (limit <= 0 || limit > 500) {
+                throw DgError.usage(T("--limit expects an integer in 1..500: ${v}", "--limit 需要 1..500 的整数：${v}"))
+            }
+        case None => ()
+    }
+    let restNoOp = ArrayList<String>()
+    var skipped = false
+    for (a in rest) {
+        if (!skipped && a == "log") {
+            skipped = true
+            continue
+        }
+        restNoOp.add(a)
+    }
+    let targets = resolveTargets(restNoOp, false)
+    let results = ArrayList<JsonValue>()
+    var failed = false
+    for (p in targets) {
+        let o = gitLogPayload(p, limit)
+        if (!Json.boolAt(o, "ok", false)) {
+            failed = true
+        }
+        if (ctx.json) {
+            results.add(o)
+        } else if (Json.boolAt(o, "ok", false)) {
+            if (!ctx.quiet) {
+                Log.ok("${p.name} · ${Json.strAt(o, "branch", "?")}")
+            }
+            for (c in Json.arrAt(o, "commits")) {
+                printOut("${Json.strAt(c, "short", "?")} ${Json.strAt(c, "subject", "")}")
+            }
+        } else {
+            Log.error(T("${p.name}: not a readable git repository", "${p.name}：不是可读的 git 仓库"))
+        }
+    }
+    if (ctx.json) {
+        printMultiProjectJson(results)
+    }
+    return if (failed) { 1 } else { 0 }
+}
+
 func cmdGit(rest: ArrayList<String>, ctx: CliContext): Int64 {
     let refs = positionalsOnly(rest, VALUE_FLAGS)
     if (refs.size == 0) {
-        throw DgError.usage(T("Usage: cambium git <pull|push|commit|status|stash|unstash|fetch> [project] [--message M] [--paths a,b]", "用法：cambium git <pull|push|commit|status|stash|unstash|fetch> [项目] [--message M] [--paths 路径1,路径2]"))
+        throw DgError.usage(T("Usage: cambium git <pull|push|commit|status|stash|unstash|fetch|log> [project] [--message M] [--paths a,b] [--limit N]", "用法：cambium git <pull|push|commit|status|stash|unstash|fetch|log> [项目] [--message M] [--paths 路径1,路径2] [--limit N]"))
     }
     let op = refs[0]
+    if (op == "log") {
+        return cmdGitLog(rest, ctx)
+    }
     var message = ""
     match (flagValue(rest, "--message")) {
         case Some(v) => message = v
@@ -4702,7 +4836,7 @@ func printHelp(): Unit {
         printOut("  update [project] [--docs S] [--dry-run]  Shallow update: git pull + progress snapshot; docs only with --docs")
         printOut("  deep [project] [--scope S] [--agent-plan F]  Deep update: git pull + sync README/AGENTS/CLAUDE; optional agent region plan")
         printOut("  journal [project] [--branch B]  View the progress log")
-        printOut("  git <pull|push|commit|stash|unstash|fetch> [project] [--message M]")
+        printOut("  git <pull|push|commit|stash|unstash|fetch|log> [project] [--message M] [--limit N]")
         printOut("  hook <install|uninstall|status> [project]  Manage the post-commit hook")
         printOut("  milestone <add|list|done|drop|remove|reopen> ...  Milestone management")
         printOut("  dashboard                Cross-project aggregate dashboard (activity/milestones/languages)")
