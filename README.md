@@ -704,6 +704,23 @@ macOS arm64 与 Linux x64 两个平台的 `cambium-<tag>-<平台>.tar.gz`，再�
 - ⚠ **v0.2.0 的 Linux 资产是坏包**（`runtime/lib/` 是空的，装下来跑不起来；
   mac 资产是好的）—— 已在 **v0.2.1** 修好，用 v0.2.1。
 
+## 分支与开发线（用户 2026-12-30 定：只保留 dev 开发）
+
+- **长期开发线只有 `dev`**。`main` 是默认 / 发版分支，不在上面开发；`gh-pages` 只放站点。
+- 2026-12-30 把当时领先 `dev` 40 个提交的主线（`feat/embed-ocr-delegate` + `fix/git-ops-hardening`，
+  含 Cambium 品牌、Dendro 委托、`git log --json`、面板级 git 操作强化）**fast-forward 并入 `dev`**
+  （无合并提交，`dev` = `fa8eb55`）。
+- 随后删除了已全部包含在 `dev` 里的开发分支（本地与 origin 同步删除；要恢复按下面的 SHA 建回即可，
+  一个提交都没丢）：
+  `feat/conf-join` 62ba635 · `feat/embed-chrome` ae3b48f · `feat/embed-fit` c73cb69 ·
+  `feat/embed-ocr-delegate` fa8eb55 · `feat/index-core` fca1230 · `feat/release-020-tool-deprecation` 663b2bc ·
+  `feat/skill-docs` 27990d4 · `feat/sylva-brand` 1559885 · `fix/cpp-graph-symbols` 64decd1 ·
+  `fix/git-ops-hardening` fa8eb55 · `fix/audit-2026-10-09` 6ad0363 · `graph/confidence-hardening` a45d24b
+- 以后的做法：需要隔离时开**短命**分支，合进 `dev` 后即删；不再养长期并行的功能线——
+  这次 `dev` 落后主线 40 个提交、两边的 AGENTS.md 各自追加不变量（编号撞车），就是教训。
+  跨仓协作先 `git log origin/dev..origin/<分支>` 看清哪条是真主线再动手。
+- 下面「项目进度」区域由引擎自动维护，仍可能列出旧分支名；下次浅更新后自然刷新。
+
 <!-- deepgit:begin progress -->
 ## 项目进度
 
