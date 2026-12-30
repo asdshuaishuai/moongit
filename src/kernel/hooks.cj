@@ -49,14 +49,20 @@ func hookBody(deepgitPath: String, hookName: String, hookLog: String): String {
     //
     // 落点用 store 下的 runs/hook.log —— 该目录 ensureStore 一直在建，
     // 但全仓从未使用过，正好拿来放这个。
-    sb.append("HOOK_LOG=\"${hookLog}\"\n")
+    // ⚠️ 写进 shell 脚本的两个路径一律单引号转义（shSingleQuote）。原来直接放进双引号里：
+    // 路径含 `"`、`$`、反引号时会被 shell 解释——这是每次 git commit 都要执行的脚本，
+    // 等于把执行权交给「安装时 --source / DEEPGIT_HOME 里恰好有什么字符」。
+    // 常规路径零感知；带空格的路径以前靠双引号能跑，现在靠单引号照样能跑。
+    let qLog = shSingleQuote(hookLog)
+    let qEngine = shSingleQuote(deepgitPath)
+    sb.append("HOOK_LOG=" + qLog + "\n")
     sb.append("mkdir -p \"$(dirname \"$HOOK_LOG\")\" 2>/dev/null || true\n")
     // 轮转：钩子每次提交都跑，不封顶会无限增长
     sb.append("if [ -f \"$HOOK_LOG\" ] && [ \"$(wc -c < \"$HOOK_LOG\" 2>/dev/null || echo 0)\" -gt 262144 ]; then\n")
     sb.append("  mv -f \"$HOOK_LOG\" \"$HOOK_LOG.1\" 2>/dev/null || true\n")
     sb.append("fi\n")
-    sb.append("if [ -x \"${deepgitPath}\" ]; then\n")
-    sb.append("  (\"${deepgitPath}\" track --quiet --source hook >/dev/null 2>>\"${hookLog}\" &)\n")
+    sb.append("if [ -x " + qEngine + " ]; then\n")
+    sb.append("  (" + qEngine + " track --quiet --source hook >/dev/null 2>>" + qLog + " &)\n")
     // 名字探测与执行必须是**同一个**：探测 cambium 却执行 deepgit（或反过来），
     // 后果是「钩子静默什么都不做」—— 用户那边表现为进度记录无声停止，
     // 没有任何报错，与「把引擎卸了」的症状一模一样（见下方卸载章节）。
@@ -69,6 +75,12 @@ func hookBody(deepgitPath: String, hookName: String, hookLog: String): String {
     sb.append(HOOK_END)
     sb.append("\n")
     return sb.toString()
+}
+
+/// POSIX shell 单引号转义：`'…'`，内部的 `'` 换成 `'\\''`（关引号、转义单引号、开引号）。
+/// 单引号里 shell 不解释 `$`、反引号、`"`、反斜杠——是往 /bin/sh 脚本里塞字面量唯一稳妥的写法。
+func shSingleQuote(s: String): String {
+    return "'" + s.replace("'", "'\\''") + "'"
 }
 
 /// 钩子日志的落点。与 store 用同一个 projectId 推导规则。
@@ -441,7 +453,8 @@ func testHookBodyCommentVaries(): Unit {
 @Test
 func testHookPrefersRecordedEnginePathOverPathLookup(): Unit {
     let script = hookBody("/abs/path/to/engine/main", "post-commit", "/tmp/lg/hook.log")
-    let absIdx = script.indexOf("[ -x \"/abs/path/to/engine/main\" ]")
+    // 路径写成单引号字面量（见 shSingleQuote）：探测的仍是「这个绝对路径可执行吗」
+    let absIdx = script.indexOf("[ -x '/abs/path/to/engine/main' ]")
     let pathIdx = script.indexOf("command -v deepgit")
     @Assert(absIdx.isSome())
     @Assert(pathIdx.isSome())
@@ -481,6 +494,37 @@ func testHookPathProbeAndInvocationUseSameBinaryName(): Unit {
         @Assert(script.indexOf("(${name} track --quiet").isSome())
         @Assert(script.indexOf("command -v ${name} ").isSome())
     }
+}
+
+/// 写进钩子脚本的路径必须单引号转义：带 `"` `$` 反引号的引擎路径 / 日志路径
+/// 不能在每次 commit 时被 shell 重新解释一遍。
+@Test
+func testHookBodyShellQuotesInterpolatedPaths(): Unit {
+    let evilEngine = "/opt/eng \"i\"ne$(touch /tmp/pwned)`id`/moongit"
+    let evilLog = "/tmp/log 'quoted' $HOME/hook.log"
+    let body = hookBody(evilEngine, "post-commit", evilLog)
+    // 转义后的字面量必须原样出现（单引号包着），裸的双引号插值不允许存在
+    @Assert(body.contains("if [ -x '/opt/eng \"i\"ne$(touch /tmp/pwned)`id`/moongit' ]; then"))
+    @Assert(body.contains("HOOK_LOG='/tmp/log '\\''quoted'\\'' $HOME/hook.log'"))
+    @Assert(!body.contains("if [ -x \""))
+    @Assert(!body.contains("HOOK_LOG=\""))
+    // 整段脚本必须能被 /bin/sh 解析（语法层面零成本验证）
+    let script = "/tmp/dg-hook-quote-${nowMillis()}.sh"
+    writeFileAtomic(script, "#!/bin/sh\n" + body)
+    try {
+        let r = execCapture("/bin/sh", ["-n", script], None, 8000)
+        @Assert(r.ok())
+    } finally {
+        removePathIfExists(script)
+    }
+}
+
+@Test
+func testShSingleQuote(): Unit {
+    @Assert(shSingleQuote("plain/path") == "'plain/path'")
+    @Assert(shSingleQuote("with space/x") == "'with space/x'")
+    @Assert(shSingleQuote("it's") == "'it'\\''s'")
+    @Assert(shSingleQuote("$HOME `id` \"q\"") == "'$HOME `id` \"q\"'")
 }
 
 @Test

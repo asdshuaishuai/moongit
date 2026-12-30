@@ -43,6 +43,14 @@ public class ExecResult {
     }
 }
 
+/// 测试用：能跑 `exec -a` 的 shell。`-a` 是 bash 扩展——macOS 的 /bin/sh 是 bash，
+/// Linux 多是 dash（`sh -c 'exec -a …'` 直接报 "exec: -a: not found" 退出 127），
+/// 于是「超时必须真的杀掉进程」这两条用例在 Linux 上根本超时不起来、恒红。
+/// 这不是被测代码的问题，是测试脚本对 shell 方言的假设；显式挑 bash 即可。
+func shellWithExecA(): String {
+    return if (fileExists("/bin/bash")) { "/bin/bash" } else { "/bin/sh" }
+}
+
 /// 杀掉子进程之后，留给读取线程收尾的时间。
 ///
 /// 这一段**在** timeoutMs 之外：等到我们决定要杀的时候，timeoutMs 已经用完了，
@@ -56,6 +64,40 @@ private const KILL_GRACE_MS: Int64 = 2000
 /// ⚠️ 这是兜底不是覆盖：用户 export 的 ProxyJump / Host 别名 / 非标准端口
 /// 必须原样传下去（见 execCapture 里那段注释）。
 public const DEFAULT_SSH_COMMAND: String = "ssh -oBatchMode=yes -oConnectTimeout=5"
+
+/// 子进程继承的环境变量白名单。
+///
+/// std.env 没有枚举全部变量的 API，只能逐个拷贝——于是这份名单就是「引擎的 git 与用户
+/// shell 里的 git 行为是否一致」的边界。两类必须进来：
+///   1. **收紧类**：用户用 `GIT_ALLOW_PROTOCOL` / `GIT_PROTOCOL_FROM_USER` 限制过协议
+///      （封掉 ext:: / file:: 这类危险传输）时，不透传等于替用户把限制拆了——
+///      引擎成了绕过用户安全配置的那条路。
+///   2. **信任与身份类**：CA 证书（SSL_CERT_FILE / SSL_CERT_DIR / GIT_SSL_CA*）、
+///      签名目录（GNUPGHOME）、配置间接层（GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM）、
+///      以及 GIT_AUTHOR_* / GIT_COMMITTER_* 身份。漏掉任何一项，表现都是
+///      「shell 里能推、面板上不能推」或「提交署名不对」，而报错原因指向别处。
+/// 有意不透传：GIT_TERMINAL_PROMPT / GIT_ASKPASS（防挂守卫，见下）、DEEPGIT_*（引擎自身）。
+/// **空串一律视为未设置**：GIT_CONFIG_GLOBAL="" 会关掉全局配置、GIT_ALLOW_PROTOCOL=""
+/// 会禁掉所有协议，把空串递下去就是在替用户改 git 行为（也是测试收尾 setVariable(k, "")
+/// 能当「还原」用的前提——否则一条用例泄漏的空值会让后面所有用例提交时没有身份）。
+let PASSTHROUGH_ENV_KEYS: Array<String> = [
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SHELL", "LANG", "LC_ALL", "TERM",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+    "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GNUPGHOME",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "OCR_HOME"]
+
+/// 环境变量存在且不是空白。
+public func envNonEmpty(key: String): Bool {
+    match (getVariable(key)) {
+        case Some(v) => return !v.trimAscii().isEmpty()
+        case None => return false
+    }
+}
 
 /// 执行命令（同步，带真实超时）。
 ///
@@ -111,14 +153,44 @@ public func execCapture(
     // 配置/会话目录（默认 ~/.opencodereview）。Canopy 打包态会显式指向应用数据目录；
     // 不透传的话 sidecar 会去读用户家目录里另一份 OCR 的状态——review spec 的规则
     // 来源就与调用方以为的不是同一份。
-    for (key in ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SHELL", "LANG", "LC_ALL", "TERM",
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK", "OCR_HOME",
-        "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
-        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY"]) {
+    // 空串 = 没设（与 DEEPGIT_HOME / GIT_SSH_COMMAND 同一约定）。这不只是风格：
+    for (key in PASSTHROUGH_ENV_KEYS) {
+        // GIT_CONFIG_GLOBAL="" 在 git 眼里是「关闭全局配置」，GIT_ALLOW_PROTOCOL=""
+        // 是「一个协议都不许」——把一个清空用的空串原样递下去，等于悄悄改了 git 的行为。
         match (getVariable(key)) {
-            case Some(v) => guardEnv[key] = v
+            case Some(v) => if (!v.isEmpty()) { guardEnv[key] = v }
             case None => ()
         }
+    }
+    // GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n 是一组带下标的
+    // 配置注入变量（CI、客户端启动器常用），下标个数不固定，单独按 count 枚举。
+    // 上限 64：超过它的不是人写的配置，是坏掉的脚本。
+    match (getVariable("GIT_CONFIG_COUNT")) {
+        case Some(c) =>
+            try {
+                let n = Int64.parse(c.trimAscii())
+                if (n > 0) {
+                    let upper = if (n < 64) { n } else { 64 }
+                    guardEnv["GIT_CONFIG_COUNT"] = "${upper}"
+                    var i: Int64 = 0
+                    while (i < upper) {
+                        let k = "GIT_CONFIG_KEY_${i}"
+                        let v = "GIT_CONFIG_VALUE_${i}"
+                        match (getVariable(k)) {
+                            case Some(kv) => guardEnv[k] = kv
+                            case None => ()
+                        }
+                        match (getVariable(v)) {
+                            case Some(vv) => guardEnv[v] = vv
+                            case None => ()
+                        }
+                        i += 1
+                    }
+                }
+            } catch (e: Exception) {
+                ()
+            }
+        case None => ()
     }
     guardEnv["GIT_TERMINAL_PROMPT"] = "0"
     guardEnv["GIT_ASKPASS"] = "/bin/true"
@@ -414,6 +486,25 @@ public func gitTry(repoDir: String, args: Array<String>): ExecResult {
     return execCapture("git", fullArgs.toArray(), None, GIT_TRY_TIMEOUT_MS)
 }
 
+/// 执行 git，不抛异常，返回结构体——超时预算由调用方指定。
+///
+/// 只有确实需要与 GIT_TRY_TIMEOUT_MS 不同预算的调用点才用它（如面板级的
+/// pull / push / fetch 走 GIT_OP_NETWORK_TIMEOUT_MS）；其余一律走 gitTry，
+/// 让「全仓 git 超时只有一个事实来源」这句话继续成立。
+public func gitTryTimeout(repoDir: String, args: Array<String>, timeoutMs: Int64): ExecResult {
+    let fullArgs = ArrayList<String>()
+    fullArgs.add("-c")
+    fullArgs.add("core.quotepath=false")
+    fullArgs.add("-c")
+    fullArgs.add("color.ui=false")
+    fullArgs.add("-C")
+    fullArgs.add(repoDir)
+    for (a in args) {
+        fullArgs.add(a)
+    }
+    return execCapture("git", fullArgs.toArray(), None, timeoutMs)
+}
+
 /// 执行 git，保留原始输出（不 trim，用于 -z 输出）
 public func gitRaw(repoDir: String, args: Array<String>): String {
     let fullArgs = ArrayList<String>()
@@ -462,7 +553,7 @@ func testExecCaptureTerminatesTimedOutProcess(): Unit {
     // 都会报 "Unable to create index.lock: File exists"。
     // 另外读取 stdout/stderr 的两个 spawn 线程也要靠进程被杀后拿到 EOF 才能退出。
     let marker = "deepgit-timeout-probe"
-    let r = execCapture("/bin/sh", ["-c", "exec -a ${marker} sleep 30"], None, 700)
+    let r = execCapture(shellWithExecA(), ["-c", "exec -a ${marker} sleep 30"], None, 700)
     @Assert(r.timedOut)
     @Assert(r.exitCode == -1)
     @Assert(r.stderr.contains("超时"))
@@ -499,7 +590,7 @@ func testExecCaptureTimeoutIsATotalBoundNotPerPhase(): Unit {
     // CLOEXEC 被去掉），它会立刻变红。不变量的正确性由构造保证，不由本次验证保证。
     let timeoutMs: Int64 = 1500
     let t0 = DateTime.now().toUnixTimeStamp().toMilliseconds()
-    let r = execCapture("/bin/sh", ["-c", "exec -a dg-totalbound-probe sleep 30"], None, timeoutMs)
+    let r = execCapture(shellWithExecA(), ["-c", "exec -a dg-totalbound-probe sleep 30"], None, timeoutMs)
     let elapsed = DateTime.now().toUnixTimeStamp().toMilliseconds() - t0
     @Assert(r.timedOut)
     @Assert(!r.ok())
@@ -708,6 +799,83 @@ func testExecCaptureDoesNotOverrideUserSshCommand(): Unit {
     // 用户没设 ⇒ 兜底的 BatchMode 守卫仍然生效（防挂的那一半不许丢）
     let r2 = execCapture("/usr/bin/env", [], None, 10000)
     @Assert(r2.stdout.contains("BatchMode=yes"))
+}
+
+/// 透传白名单回归：收紧类（协议限制）、信任类（CA / 签名 / 配置间接层）、身份类
+/// 都必须原样到达子进程。漏掉 GIT_ALLOW_PROTOCOL 的后果不是「不方便」，
+/// 是引擎替用户拆掉了自己设的安全限制。
+@Test
+func testExecCapturePassesGitHardeningVariablesThrough(): Unit {
+    setVariable("GIT_ALLOW_PROTOCOL", "ssh,https")
+    setVariable("GIT_CONFIG_NOSYSTEM", "1")
+    setVariable("GIT_CONFIG_COUNT", "1")
+    setVariable("GIT_CONFIG_KEY_0", "commit.gpgsign")
+    setVariable("GIT_CONFIG_VALUE_0", "false")
+    setVariable("SSL_CERT_FILE", "/tmp/canopy-test-ca.pem")
+    setVariable("GNUPGHOME", "/tmp/canopy-test-gnupg")
+    setVariable("GIT_AUTHOR_NAME", "ci-author")
+    try {
+        let r = execCapture("/usr/bin/env", [], None, 10000)
+        @Assert(r.exitCode == 0)
+        @Assert(r.stdout.contains("GIT_ALLOW_PROTOCOL=ssh,https"))
+        @Assert(r.stdout.contains("GIT_CONFIG_NOSYSTEM=1"))
+        @Assert(r.stdout.contains("GIT_CONFIG_COUNT=1"))
+        @Assert(r.stdout.contains("GIT_CONFIG_KEY_0=commit.gpgsign"))
+        @Assert(r.stdout.contains("GIT_CONFIG_VALUE_0=false"))
+        @Assert(r.stdout.contains("SSL_CERT_FILE=/tmp/canopy-test-ca.pem"))
+        @Assert(r.stdout.contains("GNUPGHOME=/tmp/canopy-test-gnupg"))
+        @Assert(r.stdout.contains("GIT_AUTHOR_NAME=ci-author"))
+    } finally {
+        for (k in ["GIT_ALLOW_PROTOCOL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0", "SSL_CERT_FILE", "GNUPGHOME", "GIT_AUTHOR_NAME"]) {
+            setVariable(k, "")
+        }
+    }
+}
+
+/// 没设的 GIT_CONFIG_COUNT 不能凭空造出一份空配置；非法的 count 也不能让调用崩。
+@Test
+func testExecCaptureIgnoresAbsentOrBrokenGitConfigCount(): Unit {
+    setVariable("GIT_CONFIG_COUNT", "not-a-number")
+    try {
+        let r = execCapture("/usr/bin/env", [], None, 10000)
+        @Assert(r.exitCode == 0)
+        @Assert(!r.stdout.contains("GIT_CONFIG_COUNT"))
+    } finally {
+        setVariable("GIT_CONFIG_COUNT", "")
+    }
+}
+
+/// gitTryTimeout 的预算是调用方给的：够短就能把一条慢命令判成超时（timedOut + 退出码 -1）。
+@Test
+func testGitTryTimeoutIsHonored(): Unit {
+    let dir = "/tmp/dg-trytimeout-${nowMillis()}"
+    ensureDir(dir)
+    try {
+        // alias 里 `!` 开头的走 shell：sleep 3 远超 300ms 预算
+        let r = gitTryTimeout(dir, ["-c", "alias.slow=!sleep 3", "slow"], 300)
+        @Assert(r.timedOut)
+        @Assert(r.exitCode != 0)
+        // 默认预算下同一条命令是能跑完的（避免把「alias 不被识别」误当成功）
+        let ok = gitTryTimeout(dir, ["-c", "alias.hello=!echo ran", "hello"], 30000)
+        @Assert(ok.ok())
+        @Assert(ok.stdout.contains("ran"))
+    } finally {
+        removePathIfExists(dir)
+    }
+}
+
+@Test
+func testEnvNonEmpty(): Unit {
+    @Assert(!envNonEmpty("CANOPY_SURELY_UNSET_VAR"))
+    setVariable("CANOPY_TEST_ENV_PROBE", "  ")
+    try {
+        @Assert(!envNonEmpty("CANOPY_TEST_ENV_PROBE"))
+        setVariable("CANOPY_TEST_ENV_PROBE", "x")
+        @Assert(envNonEmpty("CANOPY_TEST_ENV_PROBE"))
+    } finally {
+        setVariable("CANOPY_TEST_ENV_PROBE", "")
+    }
 }
 
 /// L12 回归：子进程的 stdin 必须是 Null 而不是 Inherit。

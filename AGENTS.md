@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 800 项测试（graph 82 / kernel 262 / flow 103 / util 101 / cli 135 / dendro 117）
-                    # Linux 上恰好 3 条环境性红（797/800），见不变量 148
+cjpm test           # 814 项测试（graph 82 / kernel 272 / flow 103 / util 105 / cli 135 / dendro 117）
+                    # Linux 上恰好 1 条环境性红（813/814），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -262,8 +262,12 @@ delegate 模式的薄适配，**不重实现**文件筛选/规则解析，也**�
 - **`extend` 对 std 类型不跨包可见**（1.0.5 实测）：`isBlank()` 等扩展在各包的 `strx.cj` 里
   各声明一份（util/text.cj、kernel/flow/cli/ai 的 strx.cj）。别指望在 util 里 extend、其他包直接用。
 - **面板级 git 操作走 `runGitOp` 白名单**（kernel/git.cj）：pull（--ff-only）/ push（无 upstream 自动
-  补 -u origin）/ commit（必须带 message，身份用 `gitUserName/gitUserEmail` 兜底）/ stash / unstash / fetch。
+  补 -u origin；一律 `-c push.default=simple`，按钮只推当前分支）/ commit（必须带 message；身份兜底
+  **只在仓库里解析不出的那一项**才补占位值，绝不覆盖仓库本地 user.*）/ stash / unstash / fetch。
   **不要往里加 reset/clean/force-push**——这是给 GUI 客户端的按钮用的，误触即事故。
+  执行纪律见不变量 166：全部在工作树根执行、选文件提交走 `:(literal)` 且勾了却暂存不了的路径整次失败、
+  超时按「结果未知」明示、回执脱敏 URL 凭据、pull/push/fetch 用 `GIT_OP_NETWORK_TIMEOUT_MS`。
+  客户端对这些操作的调用超时必须 ≥ 引擎预算 + 2s 宽限（见不变量 166 第 7 条）。
   CLI 入口 `cambium git <op> [项目] --json`；文档内容 `cambium docs [项目] --json`（单文件 200KB 截断）。
   注意：release 二进制改了命令行为后必须 `cjpm build` 重出 release，`cjpm test` 只构建测试目标——
   客户端内嵌的是 release 引擎，曾因此出现「测试全绿但内嵌引擎还是旧行为」。
@@ -3415,18 +3419,19 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 ⇒ 推广：子串匹配的守卫把「长得像」当成了「是」——每加一个 needle，就想一遍
 「哪些正常代码里会带这个子串」，把答案写进注释。
 
-### 不变量 148 · Linux 上恰好 3 条环境性红用例——不要为了变绿去改断言
+### 不变量 148 · Linux 上的环境性红用例——不要为了变绿去改断言（2026-12-30 起 3 条降为 1 条）
 
 | 用例 | 所在文件 | 夹具依赖 | Linux 上的实际行为 |
 |---|---|---|---|
-| `testExecCaptureTerminatesTimedOutProcess` | util/exec.cj | `/bin/sh -c 'exec -a <名> sleep 30'` | `/bin/sh` 是 dash，不认 `exec -a` ⇒ 进程立刻退出 ⇒ `timedOut == false` |
-| `testExecCaptureTimeoutIsATotalBoundNotPerPhase` | util/exec.cj | 同上 | 同上 |
-| `testDocWriteFailureStillPersistsProgressToStore` | flow/update.cj | `chflags uchg` 把文件锁成不可写 | 没有 `chflags` ⇒ 文档照常写成 ⇒ 拿不到 `DOC_WRITE_FAILED` |
+| `testExecCaptureTerminatesTimedOutProcess` | util/exec.cj | `/bin/sh -c 'exec -a <名> sleep 30'` | `/bin/sh` 是 dash，不认 `exec -a` ⇒ 进程立刻退出 ⇒ `timedOut == false`。**2026-12-30 已按第 2 条修夹具**：改走 `shellWithExecA()`（有 `/bin/bash` 就用 bash，没有才回 `/bin/sh`），Linux 上已绿 |
+| `testExecCaptureTimeoutIsATotalBoundNotPerPhase` | util/exec.cj | 同上 | 同上，同批修掉 |
+| `testDocWriteFailureStillPersistsProgressToStore` | flow/update.cj | `chflags uchg` 把文件锁成不可写 | 没有 `chflags` ⇒ 文档照常写成 ⇒ 拿不到 `DOC_WRITE_FAILED`。**仍是 Linux 上唯一的红**；正规修法是换 `chattr +i` 或目录权限，需在 macOS 上确认仍绿后再动 |
 
-三条红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
+红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **790/793、红的恰好是这 3 条**——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **813/814、红的恰好是上面最后 1 条**（2026-12-30 实测；
+   此前是 797/800、恰好 3 条）——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。
@@ -3880,3 +3885,64 @@ AI 主要用于深度更新」。引擎仍 AI 无关，agent 只提供托管区�
   `testRunDeepDoesNotCreateMissingCustomAgentPath`、`testRunDeepPreflightBlocksAllWritesWhenExistingTargetMalformed`。
   负控：把 CLI 的 `skipDocs = docs.isEmpty()` 改成恒 false，浅更新判据真红；恢复 deep 的 `docsPresent`
   门控或空 agent 模板，创建/幂等判据真红；允许 agent-plan 新增目标，未知文件/traversal 判据真红。
+
+### 不变量 166 · 面板级 git 操作：白名单不变，但每一条都要经得起「用户手滑 / 环境古怪 / 被掐断」
+
+2026-12-30 引擎层审查强化（用户要求：涉及 git 原始危险操作**不要过度扩展，只加强**——引擎是
+git 之上的扩展，不是改造 git）。生产代码里会改仓库的 git 命令**只有** `runGitOp` 一处
+（其余 gitTry/gitRun 全是只读：rev-parse / for-each-ref / log / status / ls-files / config --get），
+所以强化的落点就是它和它的执行层。白名单（pull/push/commit/status/stash/unstash/fetch）**一个没加、
+一个没删**。实测复现并修掉的缺陷（每条都有判据）：
+
+1. **身份兜底覆盖了仓库本地配置。** 旧实现无条件传 `-c user.name=<全局> -c user.email=<全局>`，
+   而命令行 `-c` 优先级高于 `.git/config`：给仓库单独配了身份（工作 / 个人邮箱分流）的用户，
+   面板上一点提交，作者就被换成全局身份——写进永久历史的错误归属。
+   ⇒ 现在 `commitIdentityArgs` 先问 git（`git config user.name` 在仓库目录下执行，系统/全局/本地全算），
+   解析得出就一个字不传；缺哪项补哪项；`GIT_AUTHOR_* / GIT_COMMITTER_*` 环境变量优先级高于 `-c`，也算已配置。
+   占位身份仍在（历史行为），但回执里**必须披露**（用户才知道作者信息要事后更正）。
+   判据 `testCommitIdentityFallbackDoesNotOverrideRepoLocalIdentity` / `…PlaceholderOnlyWhenNothingConfigured`。
+2. **选文件提交是 glob，不是字面量。** 实测（git 2.39）`git add -- 'a[1].txt'` 把 `a1.txt` 一起暂存；
+   以 `:` 开头的文件名被当成 magic 直接 "did not match"。⇒ pathspec 一律加 `:(literal)` 前缀
+   （git ≥ 1.9）：勾什么提交什么，也顺手堵掉 `:/` `:!` 这类 magic。判据 `testCommitPathModeMatchesLiterally`。
+3. **勾了却暂存不了的路径被静默跳过。** 过期 / 敲错的勾选 → 提交照样成功、回执照样 done。
+   ⇒ 单路径暂存不了 = 整次失败、一个文件都不动，回执列出路径；唯一例外是已暂存 rename 的旧侧
+   （它的删除已随 mv 暂存，本来就该跳）。判据 `testCommitPathModeNeverSilentlyDropsUnknownPath`。
+4. **注册路径是仓库子目录时 pathspec 对不上。** status 的路径相对工作树根（porcelain v1），
+   `git -C <子目录> add` 的 pathspec 相对当前目录。⇒ `runGitOp` 一律先 `rev-parse --show-toplevel`，
+   全部操作在工作树根执行。判据 `testRunGitOpRunsAtWorkTreeTopWhenGivenSubdirectory`。
+5. **「推送」跟着用户的 push.default 走。** 配成 `matching` 时一条裸 `git push` 会把所有同名分支
+   一起推上去——不是按钮答应的事。⇒ 钉 `-c push.default=simple`（git 2.0 起的默认值）。
+   判据 `testPushOnlyPushesCurrentBranchUnderMatchingDefault`（远端 side 分支必须原地不动）。
+6. **超时不是普通失败。** pull / push / commit / stash 被 terminate 掐断时可能已经改了一半，
+   旧回执只有 ok=false + 一句「命令超时」，与「远端拒绝」长得一样，用户 / agent 的自然反应是重试——
+   而重试正是半更新状态下最不该做的事。⇒ `gitOpResultFrom` 对超时单独明示「结果未知，先核对再重试」；
+   同时把 pull/push/fetch 的预算放宽到 `GIT_OP_NETWORK_TIMEOUT_MS`（300s），压低「被引擎掐断」的概率。
+   判据 `testGitOpTimeoutIsReportedAsUnknownOutcome`（含「网络预算 > 本地预算」）。
+7. **回执里的 URL 凭据。** stdout/stderr 原样回客户端并进日志；远端 URL 内嵌 token 时
+   git 自己的多数提示会脱敏，但 libcurl 层报错与钩子输出不保证。⇒ `redactUrlSecrets` 兜底
+   （`user:token@` → `user:***@`，`token@` → `***@`）。判据 `testRedactUrlSecrets`。
+8. **执行层环境白名单漏掉了「收紧类」与「信任类」变量。** 用户用 `GIT_ALLOW_PROTOCOL` /
+   `GIT_PROTOCOL_FROM_USER` 限制协议时不透传 = 引擎替用户拆掉了自己的安全限制；CA
+   （SSL_CERT_FILE / GIT_SSL_CA*）、签名（GNUPGHOME）、配置间接层（GIT_CONFIG_GLOBAL/SYSTEM/
+   NOSYSTEM/COUNT+KEY_n/VALUE_n）漏掉则是「shell 里能推、面板上不能推」。
+   ⇒ `PASSTHROUGH_ENV_KEYS` 补齐；**空串一律视为未设置**（`GIT_CONFIG_GLOBAL=""` 在 git 眼里是
+   「关闭全局配置」，`GIT_ALLOW_PROTOCOL=""` 是「一个协议都不许」；这也是测试收尾
+   `setVariable(k, "")` 能当「还原」用的前提——一条用例泄漏的空值曾让后面所有用例提交时没有身份）。
+   判据 `testExecCapturePassesGitHardeningVariablesThrough` / `…IgnoresAbsentOrBrokenGitConfigCount`。
+9. **钩子脚本里的路径是裸插值。** 生成进 `.git/hooks/post-commit` 的引擎路径 / 日志路径原样放进双引号，
+   含 `"` `$` 反引号时每次 commit 都被 shell 重新解释一遍。⇒ `shSingleQuote` 单引号转义 + `sh -n` 语法判据。
+
+⇒ 推广（同族判据）：
+- **「兜底」只能补缺，不能覆盖**：任何 `-c`/env 形式的默认值，先问权威来源（这里是 git 自己的解析）
+  再决定给不给；兜底生效时必须在回执里披露。
+- **用户选择的东西进 git 参数时要问三句**：是不是字面量（pathspec / refspec 的 glob 与 magic）？
+  会不会被当成选项（以 `-` 开头 → `--`）？相对谁（cwd 还是工作树根）？
+- **超时 ≠ 失败**：带副作用的操作被掐断 = 状态未知，必须与确定性失败分开说；客户端超时要 ≥ 引擎预算 + 宽限，
+  否则用户只看得到客户端那句笼统的「超时」。
+- **环境白名单的每一条都要能回答「不透传它会怎样」**：答案若是「替用户拆掉限制」或「和 shell 里的 git 不一致」，就得补。
+- **测试收尾用 `setVariable(k, "")` 还原环境时，确认被测代码把空串当「未设置」**；否则一条用例的泄漏
+  会以「后面所有用例莫名失败」的形式出现（本轮实测：3 条用例在 `git commit` 处报「没有身份」）。
+
+⇒ 有意不动（不是遗漏）：`commit` 无 paths 仍是 `add -A` 全量（agent 的 git_commit 依赖此语义）；
+`unstash` 仍是 `stash pop`（冲突时 git 自己不丢 stash）；密排的 CLI `--paths` 仍是逗号分隔
+（文件名含逗号无法经 CLI 单独勾选——现在会**明确失败**而不是静默漏掉；要支持得换传参形式，属扩展）。

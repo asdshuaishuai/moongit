@@ -12,11 +12,20 @@ set -e
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
 
-if [ -f "$HOME/.local/share/cangjie/current/envsetup.sh" ]; then
-  # shellcheck disable=SC1091
-  . "$HOME/.local/share/cangjie/current/envsetup.sh"
+# 工具链布局因平台而异：macOS 是 ~/.local/share/cangjie/current/envsetup.sh，
+# Linux 发行包多一层 cangjie/（current -> 1.0.5/cangjie/envsetup.sh）。两种都认。
+CJ_ENV=""
+for cand in "$HOME/.local/share/cangjie/current/envsetup.sh" "$HOME/.local/share/cangjie/current/cangjie/envsetup.sh"; do
+  if [ -f "$cand" ]; then
+    CJ_ENV="$cand"
+    break
+  fi
+done
+if [ -n "$CJ_ENV" ]; then
+  # shellcheck disable=SC1090
+  . "$CJ_ENV"
 else
-  echo "✗ 找不到仓颉工具链：~/.local/share/cangjie/current/envsetup.sh" >&2
+  echo "✗ 找不到仓颉工具链：~/.local/share/cangjie/current/{,cangjie/}envsetup.sh" >&2
   exit 1
 fi
 if [ -d "$HOME/.local/share/sdks/MacOSX.minimal/latest" ]; then

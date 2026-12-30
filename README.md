@@ -392,7 +392,9 @@ cambium index overview <项目>                  # 计数：符号 / 边 / 调�
 
 ### 红线（三件套共有）
 
-- git 操作白名单（pull/push/commit/stash/unstash/fetch），无 reset/clean/force-push
+- git 操作白名单（pull/push/commit/stash/unstash/fetch），无 reset/clean/force-push；
+  白名单内每条都按 AGENTS.md 不变量 166 加固：push 只推当前分支（钉 push.default=simple）、
+  commit 身份兜底不覆盖仓库本地配置、选文件提交按字面量匹配且漏不掉、超时按「结果未知」明示、回执脱敏
 - 文档写入仅限 Cambium 托管区域；用户内容逐字节保留
 - 引擎只提供事实与动作；判断与表达由 agent 完成
 
@@ -587,6 +589,15 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
+- **面板级 git 操作的边界**（2026-12-30 审查强化，细则见 AGENTS.md 不变量 166）：白名单不变；
+  pull/push/fetch 预算 300s、本地操作 120s，**客户端调用超时须 ≥ 引擎预算 + 2s**（否则用户只看到
+  客户端那句笼统的超时）；超时 = 结果未知，回执会明示、不要盲目重试；文件名含英文逗号的文件
+  无法经 CLI `--paths a,b` 单独勾选（会明确报错而不是静默漏掉），全量提交不受影响；
+  没配 git 身份时仍用占位身份 `deepgit <deepgit@local>` 提交，但回执会披露。
+- **测试基线**：`cjpm test --parallel 1` 共 814 项（graph 82 / kernel 272 / flow 103 / util 105 / cli 135 / dendro 117）。
+  Linux 上 `/bin/sh` 是 dash 时两条「超时必须真杀进程」的用例需要 bash（`exec -a` 是 bash 扩展），
+  夹具已改为自动挑 `/bin/bash`（Linux 环境性红由 3 条降到 1 条，剩 `chflags` 那条）；`scripts/ci-check.sh` 两种工具链布局（macOS `current/envsetup.sh`、
+  Linux `current/cangjie/envsetup.sh`）都认。
 - **代码置信度的边界**：孤儿是**词法级保守**判定（名字从未在非声明处出现），测试入口
   （`@Test` / `__lint*`）与入口文件已豁免；**不追**传递性死代码；语法树信号只对
   ast-grep 覆盖的语言启用（仓颉走词法近似）。**分数已按规模归一**，但低权重疑点

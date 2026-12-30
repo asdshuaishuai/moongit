@@ -2,8 +2,9 @@
 package cambium.kernel
 
 import std.collection.*
-import std.fs.*
 import std.convert.*
+import std.env.*
+import std.fs.*
 import std.unittest.*
 import std.unittest.testmacro.*
 import cambium.util.*
@@ -1809,23 +1810,106 @@ public class GitOpResult {
     }
 }
 
-func gitOpExec(root: String, op: String, args: Array<String>): GitOpResult {
-    let r = gitTry(root, args)
+/// 网络类操作（pull / push / fetch）的超时预算：比本地操作宽一档。
+///
+/// 120s 对本地 commit / stash 绰绰有余，但对一次几百 MB 的 push / pull 可能不够；
+/// 超时 = 杀进程 = 结果未知（见 gitOpResultFrom）。预算宽一档，把「被引擎掐断」
+/// 的概率压下去。客户端的调用超时必须 ≥ 这个值 + KILL_GRACE，否则客户端先超时，
+/// 用户看到的是一句笼统的「引擎超时」而不是下面那段「结果未知」的明示。
+public let GIT_OP_NETWORK_TIMEOUT_MS: Int64 = 300000
+
+/// 面板级操作统一收口：stdout/stderr 拼接、超时按「结果未知」明示、URL 凭据脱敏。
+///
+/// ⚠️ 超时不是普通的失败。pull / push / commit / stash 都是带副作用的操作，
+/// 被 terminate(force) 掐断的那一刻可能已经改了一半（push 推上了一部分 ref、
+/// pull 停在半更新的工作区）。以前这里只给 ok=false 加一句「命令超时」，
+/// 与「远端拒绝」「冲突」等确定性失败长得一模一样，用户 / agent 的自然反应是重试——
+/// 而重试正是半更新状态下最不该做的事。所以超时必须单独说出来。
+func gitOpResultFrom(op: String, r: ExecResult, note!: String = ""): GitOpResult {
     var out = r.stdout
     if (!r.stderr.isEmpty()) {
         let sep = if (out.isEmpty()) { "" } else { "\n" }
         out = out + sep + r.stderr
     }
-    return GitOpResult(op, r.ok() && !r.timedOut, out.trimAscii())
+    if (r.timedOut) {
+        let sep = if (out.isEmpty()) { "" } else { "\n" }
+        out = out + sep + pickText(
+            "⚠ [${op}] timed out and was terminated; the outcome is UNKNOWN (a push may have landed partly, a pull may have left the work tree half-updated). Check `git status` / `git log` before retrying.",
+            "⚠ [${op}] 超时已被终止，结果未知（push 可能已推上一部分，pull 可能停在半更新的工作区）。请先用 git status / git log 核对，再决定是否重试。")
+    }
+    if (!note.isEmpty()) {
+        let sep = if (out.isEmpty()) { "" } else { "\n" }
+        out = out + sep + note
+    }
+    return GitOpResult(op, r.ok() && !r.timedOut, redactUrlSecrets(out).trimAscii())
 }
 
-/// 面板级 git 操作：pull / push / commit / stash / unstash / fetch。
-/// 刻意不提供 reset/clean 等破坏性操作；commit 需要显式 message。
+/// 执行一条面板级 git 命令。network=true 走更宽的超时预算（GIT_OP_NETWORK_TIMEOUT_MS）。
+func gitOpExec(root: String, op: String, args: Array<String>, network: Bool): GitOpResult {
+    let budget = if (network) { GIT_OP_NETWORK_TIMEOUT_MS } else { GIT_TRY_TIMEOUT_MS }
+    return gitOpResultFrom(op, gitTryTimeout(root, args, budget))
+}
+
+/// 把 URL 里的凭据抹成 `***`：`https://user:token@host/path` → `https://user:***@host/path`，
+/// 只有 token 没有 user 的 `https://token@host` → `https://***@host`。
+///
+/// 面板操作的 stdout/stderr 会原样回到客户端（Git 面板的回执框）并进引擎日志。
+/// 远端 URL 里内嵌 token（`https://x:ghp_xxx@github.com/...`）时，git 自己的多数提示
+/// 会脱敏，但 libcurl 层的报错与自定义钩子 / 驱动输出不保证——本仓的红线是
+/// 「密钥不进日志、不进回执」，这里做最后一道兜底。没有 userinfo 的 URL 原样返回。
+public func redactUrlSecrets(s: String): String {
+    if (!s.contains("://")) {
+        return s
+    }
+    let parts = s.split("://")
+    let sb = StringBuilder()
+    sb.append(parts[0])
+    for (i in 1..parts.size) {
+        sb.append("://")
+        sb.append(redactUrlAuthority(parts[i]))
+    }
+    return sb.toString()
+}
+
+/// 处理 "://" 之后的那一段：authority 到首个 "/" 为止；authority 里有 "@" 才有凭据可抹。
+private func redactUrlAuthority(seg: String): String {
+    var end = seg.size
+    // 以 `/`、空白 或引号 结束 authority（报错文案里 URL 常被引号包着）
+    for (i in 0..seg.size) {
+        let c = seg[i..i + 1]
+        if (c == "/" || c == " " || c == "\"" || c == "'" || c == "\n" || c == ")") {
+            end = i
+            break
+        }
+    }
+    let authority = seg[..end]
+    var at = -1
+    var i = authority.size - 1
+    while (i >= 0) {
+        if (authority[i..i + 1] == "@") {
+            at = i
+            break
+        }
+        i -= 1
+    }
+    if (at < 0) {
+        return seg
+    }
+    let userinfo = authority[..at]
+    let host = authority[at..authority.size]
+    match (userinfo.indexOf(":")) {
+        case Some(c) => return userinfo[..c] + ":***" + host + seg[end..seg.size]
+        case None => ()
+    }
+    return "***" + host + seg[end..seg.size]
+}
+
 /// 提交选文件的数据面：工作区全部条目（XY 状态码 + 路径 + kind），无上限截断。
 /// 与 statusSummary 的差别：① 保留 XY 码并归类 kind（staged/modified/
 /// untracked/conflict）；② 条目不截 30 条——提交弹窗要列全让用户勾选；
 /// ③ `-c core.quotepath=false` 让中文路径原样输出而非八进制转义。
 /// rename 条目（porcelain 尾部 "old -> new"）原样透出，提交侧负责拆两段暂存。
+/// 输出路径一律相对**工作树根**（porcelain v1 的既定语义），与 runGitOp 在工作树根执行对齐。
 public func gitStatusEntries(dir: String): JsonValue {
     let r = gitTry(dir, ["-c", "core.quotepath=false", "status", "--porcelain"])
     let o = Json.obj()
@@ -1870,18 +1954,134 @@ public func runGitOp(root: String, op: String, message: String): GitOpResult {
     return runGitOp(root, op, message, [])
 }
 
+/// pathspec 里路径一律按字面量匹配的 magic 前缀。
+///
+/// git 的普通 pathspec 是 glob：`git add -- 'a[1].txt'` 实测会把 `a1.txt` 一起暂存
+/// （`[1]` 是字符类），勾了 A 提交了 A 和 B；以 `:` 开头的文件名则被当成 magic
+/// 直接报 "pathspec did not match"。`:(literal)`（git ≥ 1.9）把整段当字面量，
+/// 勾什么提交什么，也顺手堵掉 `:/` `:!` 这类 magic 路径被当成「全部 / 排除」的面。
+let LITERAL_PATHSPEC: String = ":(literal)"
+
+/// 路径能否被 `git add --` 暂存：存在于工作区，或仍被索引跟踪。
+/// 已暂存 rename（git mv 之后）的旧路径两者皆否——add 它会
+/// fatal: pathspec did not match——它的删除已随 mv 暂存，调用方应跳过。
+func isTrackedInIndex(root: String, relPath: String): Bool {
+    let t = gitTry(root, ["ls-files", "--", LITERAL_PATHSPEC + relPath])
+    return !t.stdout.trimAscii().isEmpty()
+}
+
+func pathIsAddable(root: String, relPath: String): Bool {
+    return fileExists(root + "/" + relPath) || isTrackedInIndex(root, relPath)
+}
+
+/// 选文件提交的暂存计划：要 add 的路径 + 勾了但无法暂存的路径。
+///
+/// ⚠️ 勾了却暂存不了的路径必须**报出来**，不能静默跳过。旧实现对「不存在且未被
+/// 跟踪」的路径直接 continue：调用方发来一个过期的勾选（文件已被删 / 改名）或
+/// 一个敲错的路径，提交照样成功、回执照样 done，用户以为那个文件进去了——
+/// 这是「跑了但没产出」里最难发现的一种。现在：单路径暂存不了 = 整次提交失败，
+/// 一个文件都不动；唯一例外是 rename 条目里已经暂存过的那一侧（见下）。
+
+/// rename 条目（porcelain 尾部 "old -> new"）拆两侧暂存。
+/// ⚠️ 不能无脑 add 两侧：git mv 之后的**已暂存** rename，旧路径
+/// 既不在工作区也不在索引，`git add -- old new` 直接
+/// fatal: pathspec 'old' did not match any files（实测 rc=128）。
+/// 它的删除已随 mv 暂存，跳过即可；未暂存的工作区 rename 则
+/// 旧路径仍在索引里，必须 add 旧路径才能把删除暂存进去。
+/// 判据：路径存在于工作区，或仍被索引跟踪（ls-files 非空）。
+/// rename 两侧都暂存不了才算缺失；单路径暂存不了一律算缺失。
+/// 文件名本身就含 " -> " 时整段先按单路径试：存在即按字面量提交，不拆。
+/// 返回 (要 add 的 pathspec 列表, 勾了但无法暂存的路径)。
+func planPathAdd(root: String, paths: Array<String>): (ArrayList<String>, ArrayList<String>) {
+    let addArgs = ArrayList<String>()
+    let missing = ArrayList<String>()
+    for (p in paths) {
+        let trimmed = p.trimAscii()
+        if (trimmed.isEmpty()) { continue }
+        if (trimmed.contains(" -> ") && !pathIsAddable(root, trimmed)) {
+            var anyAddable = false
+            for (raw in trimmed.split(" -> ")) {
+                let part = raw.trimAscii()
+                if (part.isEmpty()) { continue }
+                if (pathIsAddable(root, part)) {
+                    addArgs.add(LITERAL_PATHSPEC + part)
+                    anyAddable = true
+                }
+            }
+            if (!anyAddable) {
+                missing.add(trimmed)
+            }
+        } else if (pathIsAddable(root, trimmed)) {
+            addArgs.add(LITERAL_PATHSPEC + trimmed)
+        } else {
+            missing.add(trimmed)
+        }
+    }
+    return (addArgs, missing)
+}
+
+/// commit 的身份参数：只有 git 在**这个仓库里**解析不出的那一项才用占位身份补。
+///
+/// ⚠️ 旧实现无条件传 `-c user.name=<全局> -c user.email=<全局>`。命令行 `-c` 的
+/// 优先级高于仓库本地配置：用户给某个仓库配了 `user.email=me@company.com`
+/// （多身份的常见做法），面板上一点提交，作者就被改成了全局的个人邮箱——
+/// 写进永久历史的错误归属，事后只能 rebase 改作者。现在先问 git
+/// （`git config user.name` 在仓库目录下执行，系统/全局/本地/worktree 全算），
+/// 有就一个字都不传；缺哪项补哪项。GIT_AUTHOR_* / GIT_COMMITTER_* 环境变量
+/// 优先级高于 `-c`，算「已配置」。
+func commitIdentityArgs(root: String): (Array<String>, Bool) {
+    let name = gitTry(root, ["config", "user.name"]).stdout.trimAscii()
+    let email = gitTry(root, ["config", "user.email"]).stdout.trimAscii()
+    var hasName = !name.isEmpty()
+    var hasEmail = !email.isEmpty()
+    for (k in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"]) {
+        if (envNonEmpty(k)) {
+            hasName = true
+        }
+    }
+    for (k in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"]) {
+        if (envNonEmpty(k)) {
+            hasEmail = true
+        }
+    }
+    let args = ArrayList<String>()
+    var placeholder = false
+    if (!hasName) {
+        args.add("-c")
+        args.add("user.name=${gitUserName()}")
+        placeholder = true
+    }
+    if (!hasEmail) {
+        args.add("-c")
+        args.add("user.email=${gitUserEmail()}")
+        placeholder = true
+    }
+    return (args.toArray(), placeholder)
+}
+
 /// 选文件提交：paths 非空 = 只暂存勾选的路径。
-public func runGitOp(root: String, op: String, message: String, paths: Array<String>): GitOpResult {    let inside = gitTry(root, ["rev-parse", "--is-inside-work-tree"])
+/// 全部操作一律在**工作树根**执行：status 的路径相对工作树根（porcelain v1），
+/// 而 `git -C <目录> add -- <路径>` 的 pathspec 相对当前目录——注册路径是仓库
+/// 子目录时两者对不上，实测报 "pathspec 'x' did not match"。
+public func runGitOp(root: String, op: String, message: String, paths: Array<String>): GitOpResult {
+    let inside = gitTry(root, ["rev-parse", "--is-inside-work-tree"])
     if (!inside.ok()) {
         return GitOpResult(op, false, "不是 git 仓库：${root}")
     }
+    let top = match (repoRoot(root)) {
+        case Some(t) => t
+        case None => root
+    }
     match (op) {
-        case "pull" => return gitOpExec(root, op, ["pull", "--ff-only"])
-        case "fetch" => return gitOpExec(root, op, ["fetch", "--prune"])
+        case "pull" => return gitOpExec(top, op, ["pull", "--ff-only"], true)
+        case "fetch" => return gitOpExec(top, op, ["fetch", "--prune"], true)
         case "push" =>
+            // 「推送」按钮的语义 = 只推当前分支。git 的行为跟着用户的 push.default 走：
+            // 配成 matching 时一条裸 `git push` 会把所有同名分支一起推上去，
+            // 这不是按钮答应的事。钉成 simple（git 2.0 起的默认值），绝大多数用户零感知。
             // 无 upstream 时自动补 -u origin <branch>
-            let cur = currentBranch(root)
-            let branches = listBranches(root)
+            let cur = currentBranch(top)
+            let branches = listBranches(top)
             var upstream = ""
             for (b in branches) {
                 if (b.name == cur) {
@@ -1896,92 +2096,81 @@ public func runGitOp(root: String, op: String, message: String, paths: Array<Str
                 //   error: src refspec --mirror does not match any
                 // 可达性确实低（git check-ref-format 本就拒绝以 - 开头的分支名），
                 // 但 `--` 零成本，堵掉整类「位置参数变选项」的注入面。
-                return gitOpExec(root, op, ["push", "-u", "origin", "--", cur])
+                return gitOpExec(top, op, ["-c", "push.default=simple", "push", "-u", "origin", "--", cur], true)
             }
-            return gitOpExec(root, op, ["push"])
+            return gitOpExec(top, op, ["-c", "push.default=simple", "push"], true)
         case "commit" =>
             if (message.isBlank()) {
                 return GitOpResult(op, false, "需要提交信息（--message）")
             }
+            let (idArgs, placeholder) = commitIdentityArgs(top)
+            let note = if (placeholder) {
+                pickText(
+                    "⚠ No git identity is configured here; this commit was attributed to the placeholder identity. Set it with `git config user.name/user.email` and fix authorship with `git commit --amend --reset-author` if that matters.",
+                    "⚠ 这里没有配置 git 身份（user.name / user.email），本次提交署的是占位身份。请用 git config 配好后，在意作者信息的话 `git commit --amend --reset-author` 更正。")
+            } else {
+                ""
+            }
             // 提交范围：无 paths = add -A（全部改动，历史行为）；
             // 有 paths = 只暂存勾选的路径（选文件提交，GUI 提交弹窗消费）。
-            // rename 条目的 porcelain 尾部是 "old -> new"——新旧两侧都试暂存。
-            // ⚠️ 不能无脑 add 两侧：git mv 之后的**已暂存** rename，旧路径
-            // 既不在工作区也不在索引，`git add -- old new` 直接
-            // fatal: pathspec 'old' did not match any files（实测 rc=128）。
-            // 它的删除已随 mv 暂存，跳过即可；未暂存的工作区 rename 则
-            // 旧路径仍在索引里，必须 add 旧路径才能把删除暂存进去。
-            // 判据：路径存在于工作区，或仍被索引跟踪（ls-files 非空）。
-            var addArgs = ArrayList<String>()
-            addArgs.add("add")
             if (paths.isEmpty()) {
-                addArgs.add("-A")
-            } else {
+                let add = gitTry(top, ["add", "-A"])
+                if (!add.ok()) {
+                    return GitOpResult(op, false, ("add 失败\n" + add.stderr).trimAscii())
+                }
+                let r = gitTry(top, commitArgs(idArgs, message))
+                return gitOpResultFrom(op, r, note: note)
+            }
+            let (planArgs, planMissing) = planPathAdd(top, paths)
+            if (!planMissing.isEmpty()) {
+                // 一个都不提交：勾选与工作区已经对不上，让调用方先刷新 status 再来。
+                return GitOpResult(op, false, pickText(
+                    "paths not found in the work tree or index; nothing was committed:\n",
+                    "以下路径在工作区与索引里都不存在，未提交任何内容：\n") + joinStrings(planMissing, "\n"))
+            }
+            // 全部被过滤（如只勾了已暂存 rename 的行且两侧都已暂存）：
+            // 没有可 add 的路径就跳过 add，直接提交现有暂存区。
+            if (planArgs.size > 0) {
+                let addArgs = ArrayList<String>()
+                addArgs.add("add")
                 addArgs.add("--")
-                for (p in paths) {
-                    var sides: Array<String>
-                    if (p.contains(" -> ")) {
-                        sides = p.split(" -> ")
-                    } else {
-                        sides = [p]
-                    }
-                    for (raw in sides) {
-                        let part = raw.trimAscii()
-                        if (part.isEmpty()) { continue }
-                        if (fileExists(root + "/" + part) || isTrackedInIndex(root, part)) {
-                            addArgs.add(part)
-                        }
-                    }
+                for (a in planArgs) {
+                    addArgs.add(a)
                 }
-                // 全部被过滤（如只勾了已暂存 rename 的行且两侧都已暂存）：
-                // 没有可 add 的路径就跳过 add，直接提交现有暂存区。
-                if (addArgs.size > 2) {
-                    let add = gitTry(root, addArgs.toArray())
-                    if (!add.ok()) {
-                        return GitOpResult(op, false, ("add 失败\n" + add.stderr).trimAscii())
-                    }
+                let add = gitTry(top, addArgs.toArray())
+                if (!add.ok()) {
+                    return GitOpResult(op, false, ("add 失败\n" + add.stderr).trimAscii())
                 }
-                let r0 = gitTry(root, ["-c", "user.name=${gitUserName()}", "-c", "user.email=${gitUserEmail()}", "commit", "-m", message])
-                return gitOpCommitResult(op, r0)
             }
-            let add = gitTry(root, addArgs.toArray())
-            if (!add.ok()) {
-                return GitOpResult(op, false, ("add 失败\n" + add.stderr).trimAscii())
-            }
-            let r = gitTry(root, ["-c", "user.name=${gitUserName()}", "-c", "user.email=${gitUserEmail()}", "commit", "-m", message])
-            return gitOpCommitResult(op, r)
+            let r = gitTry(top, commitArgs(idArgs, message))
+            return gitOpResultFrom(op, r, note: note)
         case "stash" =>
             let m = if (message.isBlank()) { "cambium stash ${nowIso()}" } else { message }
-            return gitOpExec(root, op, ["stash", "push", "-m", m])
+            return gitOpExec(top, op, ["stash", "push", "-m", m], false)
         case "status" =>
             // 提交选文件的数据面（GUI 提交弹窗消费）：全量条目 JSON 文本。
             // core.quotepath=false 让中文路径原样输出而非八进制转义。
-            let e = gitStatusEntries(root)
+            let e = gitStatusEntries(top)
             return GitOpResult(op, Json.boolAt(e, "ok", false), Json.pretty(e))
-        case "unstash" => return gitOpExec(root, op, ["stash", "pop"])
+        case "unstash" => return gitOpExec(top, op, ["stash", "pop"], false)
         case _ => return GitOpResult(op, false, "未知操作：${op}（支持 pull/push/commit/status/stash/unstash/fetch）")
     }
 }
 
-/// commit 结果统一收口：stdout/stderr 拼接 + ok 判定（两条 add 路径共用）。
-func gitOpCommitResult(op: String, r: ExecResult): GitOpResult {
-    var out = r.stdout
-    if (!r.stderr.isEmpty()) {
-        let sep = if (out.isEmpty()) { "" } else { "\n" }
-        out = out + sep + r.stderr
+/// 组装 commit 命令：身份参数（可能为空）在前，子命令在后（`-c` 必须出现在子命令之前）。
+func commitArgs(idArgs: Array<String>, message: String): Array<String> {
+    let args = ArrayList<String>()
+    for (a in idArgs) {
+        args.add(a)
     }
-    return GitOpResult(op, r.ok() && !r.timedOut, out.trimAscii())
+    args.add("commit")
+    args.add("-m")
+    args.add(message)
+    return args.toArray()
 }
 
-/// 路径能否被 `git add --` 暂存：存在于工作区，或仍被索引跟踪。
-/// 已暂存 rename（git mv 之后）的旧路径两者皆否——add 它会
-/// fatal: pathspec did not match——它的删除已随 mv 暂存，调用方应跳过。
-func isTrackedInIndex(root: String, relPath: String): Bool {
-    let t = gitTry(root, ["ls-files", "--", relPath])
-    return !t.stdout.trimAscii().isEmpty()
-}
-
-/// commit 时的身份兜底：优先全局配置，没有则用占位身份，避免 commit 直接失败
+/// commit 时的身份兜底：全局有就用全局的，没有则用占位身份，避免 commit 直接失败。
+/// 只在 commitIdentityArgs 判定「这项没配」时才会被用到。
 func gitUserName(): String {
     let r = gitTry(".", ["config", "--global", "user.name"])
     let v = r.stdout.trimAscii()
@@ -2017,6 +2206,11 @@ func testRunGitOpCommitAndStash(): Unit {
     @Assert(s.ok)
     @Assert(listStashes(base).size == 1)
     let u = runGitOp(base, "unstash", "")
+    // 失败时把 git 的原话打出来：stash pop 失败有几种原因（工作区又变了 / 冲突 / 栈空），
+    // 只留一个 ok=false 下一次复现还得重猜。
+    if (!u.ok) {
+        println("unstash failed, git said:\n${u.output}")
+    }
     @Assert(u.ok)
     @Assert(listStashes(base).size == 0)
     removePathIfExists(base)
@@ -2104,6 +2298,186 @@ func testRunGitOpUnknownAndPull(): Unit {
     removePathIfExists(base)
 }
 
+
+/// 身份兜底不得覆盖仓库本地配置。
+///
+/// 命令行 `-c` 的优先级高于 `.git/config`。旧实现无条件传 `-c user.name=<全局>`，
+/// 给仓库单独配了身份（工作邮箱 / 个人邮箱分流）的用户在面板上一点提交，
+/// 作者就被换成全局身份——写进永久历史的错误归属。git 自己的解析顺序才是对的：
+/// 仓库里解析得出就一个字都不传。
+@Test
+func testCommitIdentityFallbackDoesNotOverrideRepoLocalIdentity(): Unit {
+    let base = "/tmp/deepgit-op-id-${nowMillis()}"
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["commit", "--allow-empty", "-q", "-m", "init"], false)
+    gitRun(base, ["config", "user.name", "Local Only"], false)
+    gitRun(base, ["config", "user.email", "local-only@example.com"], false)
+    writeFileAtomic(base + "/a.txt", "1")
+    let c = runGitOp(base, "commit", "feat: identity")
+    @Assert(c.ok)
+    // 作者 = 仓库本地身份（git 的提交摘要只在作者 ≠ 提交者时才打印 Author 行，所以不拿回执文本断言）
+    let author = gitRun(base, ["log", "-1", "--format=%an <%ae>"], false).trimAscii()
+    @Assert(author == "Local Only <local-only@example.com>")
+    // 没走兜底就不能有占位身份的披露
+    @Assert(!c.output.contains("占位身份") && !c.output.contains("placeholder identity"))
+    removePathIfExists(base)
+}
+
+/// 仓库里确实解析不出身份时，占位身份仍然兜底（历史行为不丢），但必须说出来。
+///
+/// 「兜底」本身是个折中：不兜底则 commit 直接失败，兜底则历史里多了一个不是用户的署名。
+/// 两害相权保留兜底，代价是必须显式披露——用户看到回执才知道作者信息需要事后更正。
+@Test
+func testCommitIdentityPlaceholderOnlyWhenNothingConfigured(): Unit {
+    let base = "/tmp/deepgit-op-id0-${nowMillis()}"
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["commit", "--allow-empty", "-q", "-m", "init"], false)
+    // 隔离全局 / 系统配置：全局指向空文件、系统配置关掉 ⇒ 仓库里 git 解析不出身份
+    setVariable("GIT_CONFIG_GLOBAL", "/dev/null")
+    setVariable("GIT_CONFIG_NOSYSTEM", "1")
+    try {
+        writeFileAtomic(base + "/a.txt", "1")
+        let c = runGitOp(base, "commit", "feat: placeholder")
+        @Assert(c.ok)
+        let author = gitRun(base, ["log", "-1", "--format=%an <%ae>"], false).trimAscii()
+        @Assert(author == "deepgit <deepgit@local>")
+        @Assert(c.output.contains("占位身份") || c.output.contains("placeholder identity"))
+    } finally {
+        setVariable("GIT_CONFIG_GLOBAL", "")
+        setVariable("GIT_CONFIG_NOSYSTEM", "")
+        removePathIfExists(base)
+    }
+}
+
+/// 勾了却暂存不了的路径必须报出来，不能静默跳过。
+///
+/// 旧实现把「不存在且未被跟踪」的路径 continue 掉：一个过期 / 敲错的勾选，
+/// 提交照样成功、回执照样 done，用户以为那个文件进去了。现在整次失败、一个文件都不动。
+@Test
+func testCommitPathModeNeverSilentlyDropsUnknownPath(): Unit {
+    let base = "/tmp/deepgit-op-ghost-${nowMillis()}"
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["commit", "--allow-empty", "-q", "-m", "init"], false)
+    writeFileAtomic(base + "/a.txt", "1")
+    let head0 = gitRun(base, ["rev-parse", "HEAD"], false)
+    let c = runGitOp(base, "commit", "feat: ghost", ["a.txt", "ghost.txt"])
+    @Assert(!c.ok)
+    @Assert(c.output.contains("ghost.txt"))
+    @Assert(gitRun(base, ["rev-parse", "HEAD"], false) == head0)
+    @Assert(gitRun(base, ["diff", "--cached", "--name-only"], false).trimAscii().isEmpty())
+    removePathIfExists(base)
+}
+
+/// 选文件提交按字面量匹配：勾什么提交什么。
+///
+/// 实测（git 2.39）：普通 pathspec 是 glob，`git add -- 'a[1].txt'` 把 `a1.txt` 也暂存了；
+/// 以 `:` 开头的文件名被当成 magic，直接 "pathspec did not match"。
+@Test
+func testCommitPathModeMatchesLiterally(): Unit {
+    let base = "/tmp/deepgit-op-lit-${nowMillis()}"
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["commit", "--allow-empty", "-q", "-m", "init"], false)
+    writeFileAtomic(base + "/a[1].txt", "1")
+    writeFileAtomic(base + "/a1.txt", "1")
+    writeFileAtomic(base + "/:weird.txt", "1")
+    let c = runGitOp(base, "commit", "feat: literal", ["a[1].txt", ":weird.txt"])
+    @Assert(c.ok)
+    let tracked = gitRun(base, ["ls-files"], false)
+    @Assert(tracked.contains("a[1].txt"))
+    @Assert(tracked.contains(":weird.txt"))
+    @Assert(!tracked.contains("a1.txt"))
+    removePathIfExists(base)
+}
+
+/// 注册路径是仓库子目录时，操作在工作树根执行：status 给的路径相对工作树根
+/// （porcelain v1），`git -C <子目录> add -- <路径>` 的 pathspec 却相对当前目录，
+/// 两者对不上（实测 "pathspec 'top.txt' did not match"）。
+@Test
+func testRunGitOpRunsAtWorkTreeTopWhenGivenSubdirectory(): Unit {
+    let base = "/tmp/deepgit-op-sub-${nowMillis()}"
+    ensureDir(base)
+    gitRun(base, ["init", "-b", "main"], false)
+    gitRun(base, ["commit", "--allow-empty", "-q", "-m", "init"], false)
+    ensureDir(base + "/sub")
+    writeFileAtomic(base + "/top.txt", "1")
+    let st = gitStatusEntries(base + "/sub")
+    let entries = Json.arrAt(st, "entries")
+    @Assert(entries.size == 1)
+    @Assert(Json.strAt(entries[0], "file", "") == "top.txt")
+    let c = runGitOp(base + "/sub", "commit", "feat: from sub", ["top.txt"])
+    @Assert(c.ok)
+    @Assert(gitRun(base, ["ls-files"], false).contains("top.txt"))
+    removePathIfExists(base)
+}
+
+/// 「推送」= 只推当前分支，与用户的 push.default 无关。
+///
+/// push.default=matching 时一条裸 `git push` 会把所有同名分支一起推上去。
+/// 用户在自己的 shell 里这么配是他们的自由；面板上一个写着「推送」的按钮
+/// 顺手把别的分支也推了，不是按钮答应的事。钉成 simple 后 side 必须留在原地。
+@Test
+func testPushOnlyPushesCurrentBranchUnderMatchingDefault(): Unit {
+    let root = "/tmp/deepgit-pushmatch-${nowMillis()}"
+    let remote = root + "-remote.git"
+    ensureDir(root)
+    gitRun(root, ["init", "--bare", remote], false)
+    gitRun(root, ["init", "-b", "main"], false)
+    writeFileAtomic(root + "/a.txt", "1")
+    gitRun(root, ["add", "."], false)
+    commitHead(root, "init")
+    gitRun(root, ["remote", "add", "origin", remote], false)
+    gitRun(root, ["push", "-q", "-u", "origin", "main"], false)
+    gitRun(root, ["branch", "side"], false)
+    gitRun(root, ["push", "-q", "-u", "origin", "side"], false)
+    // 两个分支都各前进一个提交；当前停在 main
+    gitRun(root, ["checkout", "-q", "side"], false)
+    writeFileAtomic(root + "/side.txt", "1")
+    gitRun(root, ["add", "."], false)
+    commitHead(root, "side work")
+    gitRun(root, ["checkout", "-q", "main"], false)
+    writeFileAtomic(root + "/main.txt", "1")
+    gitRun(root, ["add", "."], false)
+    commitHead(root, "main work")
+    gitRun(root, ["config", "push.default", "matching"], false)
+    let sideBefore = gitRun(remote, ["rev-parse", "refs/heads/side"], false)
+    let r = runGitOp(root, "push", "")
+    @Assert(r.ok)
+    @Assert(gitRun(remote, ["rev-parse", "refs/heads/main"], false) == gitRun(root, ["rev-parse", "main"], false))
+    @Assert(gitRun(remote, ["rev-parse", "refs/heads/side"], false) == sideBefore)
+    removePathIfExists(root)
+    removePathIfExists(remote)
+}
+
+/// 回执里的 URL 凭据必须抹掉：面板回执框会原样显示、引擎日志会记下来。
+@Test
+func testRedactUrlSecrets(): Unit {
+    @Assert(redactUrlSecrets("fatal: unable to access 'https://user:tok123@example.com/o/r.git/': x") ==
+        "fatal: unable to access 'https://user:***@example.com/o/r.git/': x")
+    @Assert(redactUrlSecrets("To https://ghp_abc@github.com/o/r") == "To https://***@github.com/o/r")
+    @Assert(redactUrlSecrets("To https://github.com/o/r\n   abc..def  main -> main") ==
+        "To https://github.com/o/r\n   abc..def  main -> main")
+    @Assert(redactUrlSecrets("git@github.com:o/r") == "git@github.com:o/r")
+    @Assert(redactUrlSecrets("https://[::1]:8443/x") == "https://[::1]:8443/x")
+    @Assert(redactUrlSecrets("no url here") == "no url here")
+}
+
+/// 超时 ≠ 普通失败：带副作用的操作被掐断时结果未知，回执必须单独说出来。
+@Test
+func testGitOpTimeoutIsReportedAsUnknownOutcome(): Unit {
+    let r = gitOpResultFrom("push", ExecResult(-1, "", "Writing objects: 40%", true))
+    @Assert(!r.ok)
+    @Assert(r.output.contains("结果未知"))
+    @Assert(r.output.contains("Writing objects: 40%"))
+    let plain = gitOpResultFrom("push", ExecResult(1, "", "! [rejected] main -> main", false))
+    @Assert(!plain.ok)
+    @Assert(!plain.output.contains("结果未知"))
+    // 网络类预算必须比本地类宽，否则「压低被引擎掐断的概率」这句话不成立
+    @Assert(GIT_OP_NETWORK_TIMEOUT_MS > GIT_TRY_TIMEOUT_MS)
+}
 
 /// git 的大输出必须完整解析 —— 跟踪文件数是写进 README 托管区的数字，不能是编的。
 ///
