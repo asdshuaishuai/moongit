@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 821 项测试（graph 82 / kernel 272 / flow 103 / util 112 / cli 135 / dendro 117）
-                    # Linux 上恰好 1 条环境性红（820/821），见不变量 148
+cjpm test           # 827 项测试（graph 82 / kernel 278 / flow 103 / util 112 / cli 135 / dendro 117）
+                    # Linux 上恰好 1 条环境性红（826/827），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3149,9 +3149,10 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
 
 ## 安全与并发基线（2026-09-30 全域对抗审查后立约）
 
-- **execCapture 超时路径的已知限制**：Cangjie SubProcess 不暴露 pid、无 kill API，
-  超时后子进程无法回收（泄漏 1 进程+2 线程+管道 FD）。volumeAccessible 已加 60s
-  结果缓存使泄漏有界。若未来 Cangjie 暴露终止 API，立即在 TimeoutException 分支补 kill。
+- **execCapture 超时路径**：对超时的**直接子进程**做 `terminate(force)`，之后最多再等 `KILL_GRACE_MS`（2s）
+  收管道 EOF。已知残留（仓颉 1.0.5 的 std.process 不暴露进程组 / setsid）：若被杀的进程已经派生了持有管道
+  写端的孙进程（ssh / gpg-agent、fixture 里没 `exec` 的 `sleep`），它们继续活着，宽限读会等满 2s。
+  （这条以前写的是「SubProcess 无 kill API、超时子进程无法回收」——早已过时，kill 已在 timedOut 分支里。）
 - **锁纪律**：同一项目的 track/update/deep 共用 `project.lock`（历史上有三把锁名导致
   钩子+手动并发丢进度条目，已统一）。新增写路径必须 withLock(project.lock)。
 - **status --json 恒定 envelope** `{projects:[], summary?}`（单项目/零项目同形状）；
@@ -3170,11 +3171,12 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 1 条环境性红用例**（夹具依赖 macOS 的 `chflags`，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 820/821。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 826/827。明细与处置见不变量 148。
   （2027-01-01 另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
-- **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
-  卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
-  验收前不要并行跑两套；单独重跑即绿。预检本身的这个薄弱点记在 `docs/ROADMAP.md`。
+- **卷可达性预检在高负载下**：一次 `stat` 超时不再当结论（首探超时后放宽预算重试一次，不变量 169），
+  以前「两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 假红」的成因已去掉。
+  机器被占满到两次探测（1.2s + 4.8s）都排不上 CPU 时仍会判「持续阻塞」，但只缓存 60s 且结论是「阻塞」
+  不是「不存在」；验收仍不建议并行跑两套（exec 的超时判据对调度延迟敏感）。
 - **置信度两类疑点的精度**（探针工程 /tmp/itest 实测，细节见不变量 150 / 151）：剩余孤儿抽 10 条
   = 6 真 / 4 误（全是框架回调）；幻觉调用抽 20 条 = 0 真（框架密集工程上这一类基本是误报）。
 - **代码索引是词法级的**（v0.3.0）：调用边是候选、不是编译器闭包；稳定 id 含行号；
@@ -3436,7 +3438,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **820/821、红的恰好是上面最后 1 条**（2027-01-01 实测；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **826/827、红的恰好是上面最后 1 条**（2027-01-01 实测；
    此前 813/814、797/800——数字随用例数变，红的始终只有这 1 条）——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
@@ -4011,3 +4013,35 @@ ROADMAP I.17。旧实现对**每个码点**都 `StringBuilder.append(Rune(cp).to
 
 ⇒ 推广：**给「正确但慢」的实现加快速路径时，把原实现留作差分对照**，而不是删掉再靠旧判据兜底——
 旧判据只钉得到它当初想到的样本，差分钉得到全部样本。
+
+### 不变量 169 · 卷可达性预检：一次超时 ≠ 不可达——放宽预算重试一次，确认阻塞才长缓存
+
+ROADMAP I.15。旧实现 `stat` 一次、预算 1.2s，超时就判不可达并缓存 60s：机器高负载时 stat 排不上 CPU，
+可达的卷在综合预览上显示「路径不存在或卷未挂载」整整一分钟（两套全量测试并行时实测复现）。
+侦察时还发现两处记录已过时：缓存的注释说「超时子进程会泄漏」（`execCapture` 早已 `terminate(force)`），
+AGENTS.md「安全与并发基线」同句。
+
+- **探测**：首探 `VOLUME_PROBE_TIMEOUT_MS`（1.2s）；超时**且没有超时史**才放宽到
+  `VOLUME_PROBE_RETRY_TIMEOUT_MS`（4.8s）再探一次。rc≠0（stat 明确答「没有这个东西」）是确定性答案，不重试。
+- **有超时史的路径只探一次**：过期缓存里记着「上次是持续阻塞」就跳过重试——macOS TCC 未授权时每次探测都要
+  吃满预算，重试只会让它每 60s 多等 4.8s 而结论不变；权限一旦授予，这一次就成功，照样自愈。
+- **缓存不变**（60s，带 timedOut）：可达卷多探的那一次只在「首探超时」时发生，正常路径零开销；
+  确认阻塞（两次都超时）才进长缓存。
+- **不用文件系统调用代替子进程**（roadmap 原来的「要做到」）：挂起的网络卷上进程内 `stat()` 会把整个引擎
+  卡死，子进程是唯一能「放弃等待」的隔离手段；仓颉也没有非阻塞 stat。要修的是「把超时当结论」，不是探法。
+- **提示语**：超时那句同时说 macOS（TCC）与非 macOS（网络卷挂起 / 机器过载）的成因——Linux 没有 TCC，
+  只说 macOS 会让 Linux 用户去找不到的设置项；没超时那句逐字不变（客户端夹具与文档引的是它）。
+- 判据（PATH 最前面放假 `stat`，真起子进程、真超时，走生产同一条路径）：
+  `testVolumeProbeRetriesOnceAfterTransientTimeout`（瞬态超时 → 重试成功，探了 2 次）、
+  `testVolumeProbeConfirmedTimeoutIsCached`（两次都超时 → (false, true)，第二次走缓存没再探）、
+  `testVolumeProbeDoesNotRetryDeterministicFailure`（rc≠0 → 只探 1 次）、
+  `testVolumeProbeSkipsRetryWhenPathWasBlockedBefore`（有超时史 → 只探 1 次）、
+  `testVolumeProbeBudgetsMatchTheDocumentedValues`、`testVolumeBlockedHintNamesBothPlatformCauses`。
+  预算经 `volumeAccessibleExWithBudget` 注入（判据压到亚秒级），生产入口 `volumeAccessibleEx` 传具名常量。
+  负控四处全真红：去掉重试 / 有超时史也重试 / 超时不进缓存 / rc≠0 也重试。
+- 判据的判据（写夹具时踩到）：假 `stat` 里「睡过预算」必须写成 `exec sleep 3 >/dev/null 2>&1`——
+  被掐掉的直接子进程就是 sleep。写成 `sleep 3` 时被掐的是 sh、sleep 成孤儿并攥着管道写端，
+  `execCapture` 杀完后的 2s 宽限读要等到它自己退出：每条用例白等 2–5 秒，而断言照样绿。
+
+⇒ 推广：**「探测 / 预检类」调用的超时是三态里的第三态**（可达 / 不可达 / 没答上来），和 git 操作的
+「超时 = 结果未知」（不变量 166 第 6 条）是同一条判据：没答上来不许记成「没有」。

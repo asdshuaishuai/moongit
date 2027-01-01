@@ -105,7 +105,8 @@ public func envNonEmpty(key: String): Bool {
 /// - 管道读取放在 spawned 线程（读到 EOF），否则大输出写满管道缓冲会卡死子进程
 /// - **先等管道读到 EOF，再 wait() 拿退出码** —— 顺序是承重的，见下方实测记录
 /// - 环境守卫掐掉最常见的挂起源：git 凭证交互提示与 ssh 交互提示
-///   （SubProcess 不暴露 pid，超时的子进程只能放弃；有守卫后实际挂死概率极低）
+///   （超时的直接子进程会被 terminate(force)，见下方 timedOut 分支；泄不了的只剩持有管道写端的
+///   孙进程——ssh / gpg-agent 之类；有守卫后实际挂死概率极低）
 /// - **timeoutMs 是整次调用的等待预算**，不是每个阶段各给一份 —— 见下方实测记录
 ///
 /// ⚠️ 为什么必须 drain-first（实测：/bin/cat 读 400000 字节文件，重复 3 次）

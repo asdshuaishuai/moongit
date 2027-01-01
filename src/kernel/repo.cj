@@ -3,6 +3,7 @@ package cambium.kernel
 
 import std.collection.*
 import std.fs.*
+import std.env.*
 import std.sync.*
 import std.time.*
 import std.unittest.*
@@ -421,46 +422,89 @@ func countChar(s: String, ch: Byte): Int64 {
 
 let MANIFEST_FILES = ["package.json", "moon.mod.json", "Cargo.toml", "Package.swift", "pyproject.toml", "go.mod", "pubspec.yaml", "pom.xml", "cjpm.toml"]
 
-// 缓存：TCC 场景每次 stat 都要吃满超时并泄漏一个 stat 子进程（SubProcess 无 kill API），
-// 缓存让长驻服务（serve/mcp）的泄漏有界且大幅加速
+// 缓存：被阻塞 / 挂起的卷每次 stat 都要吃满预算（首探 1.2s，见下）——同一轮 status 里多个 worker、
+// 以及客户端的轮询会反复探同一路径；缓存让「每个卷每 60s 只等一次」。
 //
 // ⚠️ 这张表是进程级共享可变状态，而 allProjectStatuses 用 spawn 并发采集，
 // 多个 worker 会同时读写它。无锁的 HashMap 在并发写下是数据竞争：桶链被写坏后
 // 遍历会自旋在环里，表现为 report / status 整个命令永久挂死（已实测复现，
 // 栈停在 volumeAccessibleEx 内的缓存操作）。所以读写都必须持锁。
+//
+// 早先这里写的缓存理由是「超时的 stat 子进程会泄漏」——那条已过时：execCapture 现在对超时的
+// **直接子进程**做 terminate(force)，泄不了的只剩孙进程（exec.cj 有记）。
 let volumeCache = HashMap<String, (Bool, Bool, Int64)>()  // (可达, 是否超时, 写入时刻)
 let volumeCacheLock = Mutex()
 let VOLUME_CACHE_TTL: Int64 = 60000
 
-/// 卷可达性预检：区分「路径不存在」与「TCC 访问阻塞（超时）」。
-/// 返回 (可达, 是否超时)；结果缓存 60s。
+/// 卷可达性首探预算。正常路径上 stat 是毫秒级；给到 1.2s 是为了容忍冷缓存 / 网络卷的首次访问。
+public let VOLUME_PROBE_TIMEOUT_MS: Int64 = 1200
+
+/// 首探超时后的重试预算（4 倍）。两次都超时才判「持续阻塞」。
+public let VOLUME_PROBE_RETRY_TIMEOUT_MS: Int64 = 4800
+
+/// 卷可达性预检：区分「路径不存在」与「访问被持续阻塞（超时）」。
+/// 返回 (可达, 是否超时)；结果缓存 `VOLUME_CACHE_TTL`。
 public func volumeAccessibleEx(path: String): (Bool, Bool) {
-    let now = nowMillis()
+    return volumeAccessibleExWithBudget(path, VOLUME_PROBE_TIMEOUT_MS, VOLUME_PROBE_RETRY_TIMEOUT_MS)
+}
+
+/// 同上，预算由调用方给——判据用它把等待压到亚秒级，走的是同一条真实路径（真起子进程、真超时）。
+public func volumeAccessibleExWithBudget(path: String, firstMs: Int64, retryMs: Int64): (Bool, Bool) {
     // 锁只护住缓存表本身，绝不跨越 execCapture —— 否则并发采集退化成串行 stat
     volumeCacheLock.lock()
     let hit = volumeCache.get(path)
     volumeCacheLock.unlock()
+    // 过期记录只留一个用途：上次是「持续阻塞」的路径这回不重试。
+    // macOS TCC 未授权时每次探测都要吃满预算，重试只会让它每 60s 多等 4.8s，而结论不会变；
+    // 权限一旦授予，这一次就成功，照样自愈。
+    var wasBlocked = false
     match (hit) {
         case Some((ok, timedOut, at)) =>
-            if (now - at < VOLUME_CACHE_TTL) {
+            if (nowMillis() - at < VOLUME_CACHE_TTL) {
                 // timedOut 必须一起缓存：以前只存 ok，于是同一个被 TCC 阻塞的卷，
                 // 第一次调用提示「访问被持续阻塞」，60 秒内的后续调用却变成
                 // 「路径不存在或卷未挂载」—— 同一状态给出两种互相矛盾的解释。
                 return (ok, timedOut)
             }
+            wasBlocked = timedOut
         case None => ()
     }
-    let r = execCapture("stat", [path], None, 1200)
-    let ok = r.ok() && !r.timedOut
+    let (ok, timedOut) = volumeProbe(path, wasBlocked, firstMs, retryMs)
     volumeCacheLock.lock()
-    volumeCache[path] = (ok, r.timedOut, now)
+    volumeCache[path] = (ok, timedOut, nowMillis())
     volumeCacheLock.unlock()
-    return (ok, r.timedOut)
+    return (ok, timedOut)
+}
+
+/// 探测本体（不碰缓存）：首探 `firstMs`；**超时且没有超时史**才放宽到 `retryMs` 再探一次。
+///
+/// 一次超时只是「这次没答上来」，不是「不可达」：机器高负载时 stat 排不上 CPU，旧实现把这一次
+/// 超时当结论并缓存 60 秒——可达的卷在综合预览上显示「路径不存在」整整一分钟
+/// （两套全量测试并行时实测复现，ROADMAP I.15）。rc≠0（路径真的不存在）是确定性的答案，不重试。
+func volumeProbe(path: String, wasBlocked: Bool, firstMs: Int64, retryMs: Int64): (Bool, Bool) {
+    var r = execCapture("stat", [path], None, firstMs)
+    if (r.timedOut && !wasBlocked) {
+        r = execCapture("stat", [path], None, retryMs)
+    }
+    return (r.ok() && !r.timedOut, r.timedOut)
 }
 
 public func volumeAccessible(path: String): Bool {
     let (ok, _) = volumeAccessibleEx(path)
     return ok
+}
+
+/// 卷不可达时给用户看的那句话。两种成因处置完全不同，必须分开说：
+/// - 超时：两次探测（1.2s + 4.8s）都没答上来。macOS 上最常见的是 TCC；Linux 没有 TCC，
+///   同一个症状的成因是网络卷挂起或机器过载——只说 macOS 会让 Linux 用户去找不到的设置项。
+/// - 没超时：stat 明确答了「没有这个东西」。
+func volumeBlockedHint(root: String, timedOut: Bool): String {
+    if (timedOut) {
+        return "无法访问 ${root} —— 访问被持续阻塞。macOS：很可能是未授予「可移除宗卷」访问权限" +
+            "（系统设置 → 隐私与安全性 → 文件与文件夹 → Cambium）；" +
+            "也可能是网络卷（NFS / SMB）挂起，或机器负载过高（引擎已放宽预算重试仍超时）"
+    }
+    return "路径不存在或卷未挂载：${root}"
 }
 
 /// 月度活跃度统计的提交条数上限。
@@ -522,12 +566,7 @@ public func collectFacts(root: String, kind: String, config: Config, commits: In
     // 放在分支之前，两个 kind 共用同一个闸门，不会再漏。
     let (accessible, timedOut) = volumeAccessibleEx(root)
     if (!accessible) {
-        let hint = if (timedOut) {
-            "无法访问 ${root} —— 访问被持续阻塞，很可能是 macOS 未授予「可移除宗卷」访问权限（系统设置 → 隐私与安全性 → 文件与文件夹 → Cambium）"
-        } else {
-            "路径不存在或卷未挂载：${root}"
-        }
-        throw DgError("VOLUME_BLOCKED", hint, 1, None)
+        throw DgError("VOLUME_BLOCKED", volumeBlockedHint(root, timedOut), 1, None)
     }
     if (kind != "git") {
         return collectDirFacts(root, config)
@@ -1129,6 +1168,128 @@ func testVolumeCacheIsSafeUnderConcurrentAccess(): Unit {
     @Assert(t1 == t2)
 
     removePathIfExists(existing)
+}
+
+/// 在 PATH 最前面放一个假 `stat`（execCapture 把 PATH 透传给子进程，裸名 `stat` 就解析到它）。
+/// 每次被调用往 `<dir>/log` 追加一行；按 kind 决定行为：
+///   forward   —— 直接转发给真 stat（用来数「探了几次」）
+///   transient —— 第一次睡过预算（被引擎掐掉），之后转发（模拟机器一时卡住）
+///   always    —— 每次都睡过预算（模拟 TCC 阻塞 / 网络卷挂起）
+/// 「睡过预算」一律写成 `exec sleep 3 >/dev/null 2>&1`：让被掐掉的**直接子进程**就是 sleep。
+/// 写成 `sleep 3` 的话被掐的是 sh、sleep 成孤儿，而它继承了管道写端——execCapture 杀完子进程后的
+/// 2s 宽限读要等到 sleep 自己退出（实测每条用例白等 2–5 秒）。真 stat 没有孙进程，没有这件事。
+/// 返回 (临时目录, 原 PATH)；调用方在 finally 里 restoreFakeStat 还原 PATH 并删目录。
+func installFakeStat(kind: String): (String, String) {
+    let dir = "/tmp/deepgit-volfake-${kind}-${nowMillis()}"
+    ensureDir(dir)
+    let realStat = execCapture("which", ["stat"], None, 8000).stdout.trimAscii()
+    let body = match (kind) {
+        case "transient" =>
+            "if [ ! -f '" + dir + "/hit' ]; then echo 1 > '" + dir + "/hit'; exec sleep 3 >/dev/null 2>&1; fi"
+        case "always" => "exec sleep 3 >/dev/null 2>&1"
+        case _ => ":"
+    }
+    writeFileAtomic(dir + "/stat", "#!/bin/sh\necho call >> '" + dir + "/log'\n" + body + "\nexec " + realStat + " \"$@\"\n")
+    execCapture("chmod", ["755", dir + "/stat"], None, 8000)
+    let oldPath = match (getVariable("PATH")) {
+        case Some(v) => v
+        case None => ""
+    }
+    setVariable("PATH", dir + ":" + oldPath)
+    return (dir, oldPath)
+}
+
+func restoreFakeStat(dir: String, oldPath: String): Unit {
+    setVariable("PATH", oldPath)
+    removePathIfExists(dir)
+}
+
+/// 假 stat 被调用的次数（log 的行数）。前提守卫靠它：别让「没探就成功了」冒充通过。
+func fakeStatCalls(dir: String): Int64 {
+    return countChar(readFileTextOr(dir + "/log", ""), 0x0au8)
+}
+
+@Test
+func testVolumeProbeBudgetsMatchTheDocumentedValues(): Unit {
+    @Assert(VOLUME_PROBE_TIMEOUT_MS == 1200)
+    @Assert(VOLUME_PROBE_RETRY_TIMEOUT_MS == 4800)
+}
+
+@Test
+func testVolumeProbeRetriesOnceAfterTransientTimeout(): Unit {
+    // 一次超时 ≠ 不可达（ROADMAP I.15 / AGENTS 不变量 169）：首探超时后放宽预算再探，
+    // 探到了就是可达。旧实现把首探超时当结论并缓存 60 秒——可达的卷显示成「路径不存在」整整一分钟。
+    let existing = "/tmp/deepgit-voltr-${nowMillis()}"
+    ensureDir(existing)
+    let (dir, oldPath) = installFakeStat("transient")
+    try {
+        let (ok, timedOut) = volumeAccessibleExWithBudget(existing, 300, 5000)
+        @Assert(ok)
+        @Assert(!timedOut)
+        @Assert(fakeStatCalls(dir) == 2)   // 首探超时 + 重试各一次
+    } finally {
+        restoreFakeStat(dir, oldPath)
+        removePathIfExists(existing)
+    }
+}
+
+@Test
+func testVolumeProbeConfirmedTimeoutIsCached(): Unit {
+    // 两次都没答上来才是「持续阻塞」，并且缓存：后续调用结论一致、不再探
+    let (dir, oldPath) = installFakeStat("always")
+    try {
+        let p = "/tmp/deepgit-volal-${nowMillis()}-no-such"
+        let (ok1, t1) = volumeAccessibleExWithBudget(p, 300, 400)
+        @Assert(!ok1 && t1)
+        @Assert(fakeStatCalls(dir) == 2)   // 首探 + 重试
+        let (ok2, t2) = volumeAccessibleExWithBudget(p, 300, 400)
+        @Assert(!ok2 && t2)
+        @Assert(fakeStatCalls(dir) == 2)   // 第二次走缓存
+    } finally {
+        restoreFakeStat(dir, oldPath)
+    }
+}
+
+@Test
+func testVolumeProbeDoesNotRetryDeterministicFailure(): Unit {
+    // rc≠0 是确定性答案（路径不存在）：重试只是白等
+    let (dir, oldPath) = installFakeStat("forward")
+    try {
+        let missing = "/tmp/deepgit-volnope-${nowMillis()}"
+        let (ok, timedOut) = volumeAccessibleExWithBudget(missing, 5000, 5000)
+        @Assert(!ok && !timedOut)
+        @Assert(fakeStatCalls(dir) == 1)
+    } finally {
+        restoreFakeStat(dir, oldPath)
+    }
+}
+
+@Test
+func testVolumeProbeSkipsRetryWhenPathWasBlockedBefore(): Unit {
+    // 有超时史的路径只探一次：macOS TCC 未授权时每轮多等 4.8s 而结论不会变；
+    // 权限一旦授予，这一次就成功，照样自愈
+    let (dir, oldPath) = installFakeStat("always")
+    try {
+        let p = "/tmp/deepgit-volblk-${nowMillis()}"
+        let (ok, timedOut) = volumeProbe(p, true, 300, 400)
+        @Assert(!ok && timedOut)
+        @Assert(fakeStatCalls(dir) == 1)
+    } finally {
+        restoreFakeStat(dir, oldPath)
+    }
+}
+
+@Test
+func testVolumeBlockedHintNamesBothPlatformCauses(): Unit {
+    // 超时那句要同时说清 macOS（TCC）与非 macOS（网络卷 / 过载）的成因；
+    // 没超时那句保持原样（客户端夹具与文档都引的是这句）
+    let t = volumeBlockedHint("/x", true)
+    @Assert(t.contains("/x"))
+    @Assert(t.contains("访问被持续阻塞"))
+    @Assert(t.contains("可移除宗卷"))
+    @Assert(t.contains("NFS"))
+    let m = volumeBlockedHint("/x", false)
+    @Assert(m == "路径不存在或卷未挂载：/x")
 }
 
 /// 仓库读不出来时 collectFacts 必须抛错，而不是返回一批清零的「事实」。

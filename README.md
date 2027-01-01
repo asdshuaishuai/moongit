@@ -585,7 +585,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 ## 构建细节与已知边界
 
 见 [AGENTS.md](AGENTS.md)（仓颉编码约定、macOS SDK 兼容；测试基线以 `cjpm test` 实跑为准，
-当前 821 项——Linux 上有 1 条环境性红用例，见下）。
+当前 827 项——Linux 上有 1 条环境性红用例，见下）。
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
@@ -594,7 +594,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
   客户端那句笼统的超时）；超时 = 结果未知，回执会明示、不要盲目重试；文件名含英文逗号的文件
   无法经 CLI `--paths a,b` 单独勾选（会明确报错而不是静默漏掉），全量提交不受影响；
   没配 git 身份时仍用占位身份 `deepgit <deepgit@local>` 提交，但回执会披露。
-- **测试基线**：`cjpm test --parallel 1` 共 821 项（graph 82 / kernel 272 / flow 103 / util 112 / cli 135 / dendro 117）。
+- **测试基线**：`cjpm test --parallel 1` 共 827 项（graph 82 / kernel 278 / flow 103 / util 112 / cli 135 / dendro 117）。
   Linux 上 `/bin/sh` 是 dash 时两条「超时必须真杀进程」的用例需要 bash（`exec -a` 是 bash 扩展），
   夹具已改为自动挑 `/bin/bash`（Linux 环境性红由 3 条降到 1 条，剩 `chflags` 那条）；`scripts/ci-check.sh` 两种工具链布局（macOS `current/envsetup.sh`、
   Linux `current/cangjie/envsetup.sh`）都认。
@@ -634,8 +634,10 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
     自动重建一次——见证是 `codegraph.db` 里 `store_meta` 的 `payload_shape` 行，不去读 index.json
     （解析几 MB 的 JSON 仍要上百毫秒，而 `index query` 每次都要过新鲜度判定；解码本身 2027-01-01 起走
     严格构造的快速路径，不再是大头——`AGENTS.md` 不变量 168）。
-  · **卷可达性预检靠起 `stat` 进程、预算 1.2 秒**：机器高负载时会把可达的卷判成超时并缓存 60 秒
-    （两套全量测试并行时实测复现过一次，单独重跑即绿）。
+  · **卷可达性预检靠起 `stat` 子进程**（挂起的网络卷上进程内 stat 会卡死整个引擎，子进程是唯一能放弃等待的
+    隔离手段）：首探 1.2s，超时后放宽到 4.8s 重试一次，两次都超时才判「持续阻塞」并缓存 60 秒
+    （2026-12-30 前是一次超时即判不可达并缓存，高负载下可达的卷会显示成「路径不存在」一分钟；
+    `AGENTS.md` 不变量 169）。
   · MCP 工具尚未声明 `outputSchema`（形状靠 `structuredContent` 与描述文字约定）；
     两遍词法扫描（成员级扫描器与 `build.cj` 的引用遍）各有一套口径，偶有不一致；
     其余未做项见 [docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -649,7 +651,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 - **Linux 上有 1 条环境性红用例**（改动前就红，与功能无关，不要为了变绿去改断言）：
   `testDocWriteFailureStillPersistsProgressToStore`——没有 `chflags uchg`，「把文件锁成只读再写」这个
   前提造不出来（文档照常写成，拿不到 `DOC_WRITE_FAILED`）。另两条（`/bin/sh` 是 dash 不认 `exec -a`）
-  2026-12-30 已改夹具修掉。2027-01-01 在 Linux 上实跑 820/821；macOS 上未实跑。
+  2026-12-30 已改夹具修掉。2027-01-01 在 Linux 上实跑 826/827；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可
