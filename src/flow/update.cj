@@ -1433,8 +1433,15 @@ func testDocWriteFailureStillPersistsProgressToStore(): Unit {
     ensureDir(testHome)
     enterTestHome(testHome)
     var projId = ""
-    // 空串表示「还没锁任何文件」，finally 据此决定要不要 nouchg
+    // 空串表示「还没锁任何文件 / 目录」，finally 据此决定要不要解锁
     var locked = ""
+    var lockedDir = ""
+    // 「把一个文件锁成写不进去、而权限位看不出来」只有 macOS 的 chflags uchg 做得到（Linux 的 chattr +i 要 root）。
+    // 没有 chflags 的平台改锁**文档所在目录**的写权限：writeFileAtomic 要在同目录建临时文件，建不出来就是写失败；
+    // 只锁这一个文档所在的目录，README.md 照常写成——「部分文档可写、部分不可写」的场景不变（不变量 148）。
+    let hasChflags = commandExists("chflags")
+    // 被锁的那份 agent 文档：macOS 是根目录的 AGENTS.md，否则是 docs-ro/AGENTS.md
+    let agentsRel = if (hasChflags) { "AGENTS.md" } else { "docs-ro/AGENTS.md" }
     try {
         let repo = base + "/repo"
         ensureDir(repo)
@@ -1442,11 +1449,18 @@ func testDocWriteFailureStillPersistsProgressToStore(): Unit {
         writeFileAtomic(repo + "/README.md", "# g\n")
         writeFileAtomic(repo + "/AGENTS.md", "# a\n")
         writeFileAtomic(repo + "/a.py", "q\n")
+        if (!hasChflags) {
+            ensureDir(repo + "/docs-ro")
+            writeFileAtomic(repo + "/docs-ro/AGENTS.md", "# a\n")
+        }
         gitRun(repo, ["add", "."], false)
         gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat: init"], false)
         let (p, _) = addProject(repo, "docfail", ArrayList<String>(), "")
         projId = p.id
         let cfg = Config.defaults()
+        if (!hasChflags) {
+            cfg.agentDocCandidates.add("docs-ro/AGENTS.md")
+        }
 
         // 默认档（docs=""、skipDocs=false）会同时写 README.md 与已存在的 AGENTS.md，
         // 正是要制造「部分文档可写、部分不可写」的场景
@@ -1466,12 +1480,17 @@ func testDocWriteFailureStillPersistsProgressToStore(): Unit {
         gitRun(repo, ["add", "."], false)
         gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat: two"], false)
 
-        // 锁住 AGENTS.md（不可变位：权限位仍是 0644，查权限位抓不到）
-        let agents = repo + "/AGENTS.md"
+        // 锁住 AGENTS.md（macOS：不可变位，权限位仍是 0644，查权限位抓不到；其它：所在目录去写位）
+        let agents = repo + "/" + agentsRel
         let agentsAfterRound1 = readFileTextOr(agents, "")
         @Assert(agentsAfterRound1.contains("Cambium"))
-        execCapture("chflags", ["uchg", agents], None, 8000)
-        locked = agents
+        if (hasChflags) {
+            execCapture("chflags", ["uchg", agents], None, 8000)
+            locked = agents
+        } else {
+            execCapture("chmod", ["500", repo + "/docs-ro"], None, 8000)
+            lockedDir = repo + "/docs-ro"
+        }
 
         // 核心：必须以 DOC_WRITE_FAILED 结束，**而不是**在写循环里就抛掉整轮
         var code = ""
@@ -1506,6 +1525,10 @@ func testDocWriteFailureStillPersistsProgressToStore(): Unit {
     } finally {
         if (!locked.isEmpty()) {
             execCapture("chflags", ["nouchg", locked], None, 8000)
+        }
+        if (!lockedDir.isEmpty()) {
+            // 不还回去的话，下面的 removePathIfExists 删不掉目录里的文件，/tmp 每轮多留一个沙箱
+            execCapture("chmod", ["755", lockedDir], None, 8000)
         }
         exitTestHome()
         if (!projId.isEmpty()) {

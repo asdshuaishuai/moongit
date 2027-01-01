@@ -595,7 +595,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 ## 构建细节与已知边界
 
 见 [AGENTS.md](AGENTS.md)（仓颉编码约定、macOS SDK 兼容；测试基线以 `cjpm test` 实跑为准，
-当前 837 项——Linux 上有 1 条环境性红用例，见下）。
+当前 837 项——Linux 上全绿；曾经的环境性红见下）。
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
@@ -658,10 +658,10 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
     `git_op` / `list_milestones` / `milestone_add` / `milestone_action`），`tools --json` 独有 4 个
     （`get_milestones` / `git_commit` / `git_pull_push` / `milestone_done`——客户端 AgentCore 按这些名字分发）。
     6 个旧名别名两边一致。本轮新增的 `index_*` 九个两边同名同数；并表要动客户端的分发表，另起一轮。
-- **Linux 上有 1 条环境性红用例**（改动前就红，与功能无关，不要为了变绿去改断言）：
-  `testDocWriteFailureStillPersistsProgressToStore`——没有 `chflags uchg`，「把文件锁成只读再写」这个
-  前提造不出来（文档照常写成，拿不到 `DOC_WRITE_FAILED`）。另两条（`/bin/sh` 是 dash 不认 `exec -a`）
-  2026-12-30 已改夹具修掉。2027-01-01 在 Linux 上实跑 836/837；macOS 上未实跑。
+- **Linux 上的环境性红已清零**（曾经 3 条，都是夹具依赖 macOS / bash 的行为，不是功能坏了；
+  处置一律是改夹具而不是改断言——`AGENTS.md` 不变量 148）：两条 `/bin/sh` 是 dash 不认 `exec -a` 的
+  2026-12-30 改走 bash；`testDocWriteFailureStillPersistsProgressToStore` 2027-01-01 改为在没有 `chflags` 的
+  平台锁文档所在目录的写权限（macOS 分支一字未动）。2027-01-01 在 Linux 上实跑 837/837；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可

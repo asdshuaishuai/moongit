@@ -46,7 +46,7 @@ cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
 cjpm test           # 837 项测试（graph 82 / kernel 286 / flow 103 / util 112 / cli 137 / dendro 117）
-                    # Linux 上恰好 1 条环境性红（836/837），见不变量 148
+                    # Linux 上全绿（837/837）；曾经的环境性红见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3170,9 +3170,9 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   不影响正确性（macOS 会按年龄清理 `/tmp`），但排查问题时 `/tmp` 里一堆同名目录
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
-- **Linux 上恰好 1 条环境性红用例**（夹具依赖 macOS 的 `chflags`，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 836/837。明细与处置见不变量 148。
-  （2027-01-01 另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
+- **Linux 上没有环境性红**（2027-01-01 起；最后一条 `chflags` 夹具已跨平台化）：全量 `cjpm test --parallel 1`
+  的验收口径是 **837/837 全绿**，多一条红都要查。历史与处置见不变量 148。
+  （同日另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
 - **卷可达性预检在高负载下**：一次 `stat` 超时不再当结论（首探超时后放宽预算重试一次，不变量 169），
   以前「两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 假红」的成因已去掉。
   机器被占满到两次探测（1.2s + 4.8s）都排不上 CPU 时仍会判「持续阻塞」，但只缓存 60s 且结论是「阻塞」
@@ -3427,19 +3427,19 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 ⇒ 推广：子串匹配的守卫把「长得像」当成了「是」——每加一个 needle，就想一遍
 「哪些正常代码里会带这个子串」，把答案写进注释。
 
-### 不变量 148 · Linux 上的环境性红用例——不要为了变绿去改断言（2026-12-30 起 3 条降为 1 条）
+### 不变量 148 · Linux 上的环境性红用例——不要为了变绿去改断言（2026-12-30 起 3 条降为 1 条，2027-01-01 起为 0）
 
 | 用例 | 所在文件 | 夹具依赖 | Linux 上的实际行为 |
 |---|---|---|---|
 | `testExecCaptureTerminatesTimedOutProcess` | util/exec.cj | `/bin/sh -c 'exec -a <名> sleep 30'` | `/bin/sh` 是 dash，不认 `exec -a` ⇒ 进程立刻退出 ⇒ `timedOut == false`。**2026-12-30 已按第 2 条修夹具**：改走 `shellWithExecA()`（有 `/bin/bash` 就用 bash，没有才回 `/bin/sh`），Linux 上已绿 |
 | `testExecCaptureTimeoutIsATotalBoundNotPerPhase` | util/exec.cj | 同上 | 同上，同批修掉 |
-| `testDocWriteFailureStillPersistsProgressToStore` | flow/update.cj | `chflags uchg` 把文件锁成不可写 | 没有 `chflags` ⇒ 文档照常写成 ⇒ 拿不到 `DOC_WRITE_FAILED`。**仍是 Linux 上唯一的红**；正规修法是换 `chattr +i` 或目录权限，需在 macOS 上确认仍绿后再动 |
+| `testDocWriteFailureStillPersistsProgressToStore` | flow/update.cj | `chflags uchg` 把文件锁成不可写 | 没有 `chflags` ⇒ 文档照常写成 ⇒ 拿不到 `DOC_WRITE_FAILED`。**2027-01-01 已按第 2 条修夹具**：有 `chflags` 走原路（分支一字未动）；没有的平台把 agent 文档放到 `docs-ro/AGENTS.md`（经 `agentDocCandidates`），锁**它所在目录**的写权限——`writeFileAtomic` 要在同目录建临时文件，建不出来就是写失败，而 README.md 照常写成，「部分文档可写、部分不可写」的场景不变（`chattr +i` 要 root，不可用）。finally 里 `chmod 755` 还回去，否则沙箱删不干净。负控：写失败改成就地抛（原缺陷）→ 红；不锁 → 红 |
 
 红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **836/837、红的恰好是上面最后 1 条**（2027-01-01 实测；
-   此前 813/814、797/800——数字随用例数变，红的始终只有这 1 条）——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **837/837 全绿**（2027-01-01 实测；此前 836/837、813/814、
+   797/800——环境红一条条修到 0）——多一条红都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。
