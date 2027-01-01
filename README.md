@@ -406,7 +406,7 @@ prompt 组装、工具调用循环、答案渲染——与 deepDesign 之于 moo
 
 ## 多平台路线
 
-引擎是**唯一的业务核心**，所有 UI 交互层（各平台客户端）只消费它的两种接口：CLI `--json`（客户端主通道，以子进程方式调用）与 MCP（`cambium mcp`，stdio JSON-RPC，AI agent 用）。传输层只在本机进程之间通信（子进程 + 管道/stdio），**不跨网络，没有 HTTP 服务**。
+引擎是**唯一的业务核心**，所有 UI 交互层（各平台客户端）只消费它的两种接口：CLI `--json`（客户端主通道，以子进程方式调用）与 MCP（`cambium mcp`，stdio JSON-RPC，AI agent 用）。客户端传输层只在本机进程之间通信（子进程 + 管道/stdio），**不跨网络**；引擎另带一个只绑 `127.0.0.1`、供人直接使用的本地网页控制台 `cambium web`（见「本地网页控制台」，**不是客户端接口**）。
 
 > 「进程内」这个词在本仓库里只指**进程内 FFI**（把引擎编成 dylib 链接进客户端）——
 > 那条路在仓颉 1.0.5 上**已决定不做**（见 `AGENTS.md` 不变量 58），
@@ -475,6 +475,8 @@ cambium render <arch|index> <项目> [--confidence] [--force]
                                   用持久化 payload 渲染单文件交互 HTML（未变即复用）
 cambium tools / cambium mcp / cambium skill <print|install>
                                   agent 三件套：工具清单 / MCP 服务器 / Skill 教学包
+cambium web [--port N] [--open]
+                                  本地网页控制台（只绑 127.0.0.1，供人使用；--open 打开浏览器）
 cambium context [项目] [--budget N]
                                   agent 上下文包
 cambium config <list|get|set> [k] [v]
@@ -491,11 +493,39 @@ cambium version                   引擎版本号
 路径子串不算引用（路径里的时间戳、版本号与「用户指的是它」无关）。两个项目同名时全名仍是第一个——名字的唯一性
 该在注册时保证（`AGENTS.md` 不变量 171）。
 
+## 本地网页控制台（`cambium web`，只给引擎自己用）
+
+引擎自带一个本地网页控制台，供人直接在浏览器里看/操作引擎（**不是客户端接口**：Canopy 等客户端仍只经
+CLI `--json` 与 MCP，不依赖它）：
+
+```sh
+cambium web              # http://127.0.0.1:7777/（只绑回环；Ctrl+C 停止）
+cambium web --port 7778  # 换端口
+cambium web --open       # 顺便调用 xdg-open / open 打开默认浏览器
+```
+
+页面（HTML / CSS / JS）内嵌在二进制里，离线可用、无外链资源。覆盖：总览（dashboard + 状态 + 里程碑 +
+语言分布）、项目（状态 / 里程碑 / 日志 / 文档 / 提交 / 图谱 / 操作）、速度（周柱状图 + 7/28 天环比）。
+
+- **只绑 127.0.0.1**：Host 必须是回环名（挡 DNS rebinding）、无 CORS、POST 校验同源 Origin /
+  `Sec-Fetch-Site` 与 `Content-Type: application/json`；没有静态文件路由（页面是内置字符串）。
+- 只读接口与 CLI 共用 payload 构造点（`/api/status` = `status --json`、`/api/dashboard`、
+  `/api/velocity`、`/api/milestones`、`/api/journal`、`/api/docs`、`/api/git/log`）；
+  写操作复用同一批核心函数（`update` / `deep` / `track` / `git` / `milestone` / `render`）。
+- 图谱页：`/api/render/check` 探存在性、`/api/render` 触发生成、
+  `/api/graph?project=&kind=index|arch` 直接返回产物 HTML（控制台用 iframe 嵌入，也可新窗口打开）。
+- 串行处理请求（本地单用户）；长动作（`deep`、`render index`）执行期间其它请求排队。
+- 实拍见 [docs/web-console/](docs/web-console/)（headless Chromium 上的真实页面）。
+- 边界：它**不是**第三套对外契约（没有 OpenAPI、`/api/*` 没有稳定性承诺，客户端不得依赖）；
+  给 agent / 客户端用的能力仍按「CLI 子命令 + MCP 工具 + `tools --json`」同步（不变量 142）。
+  HTTP 服务的唯一豁免就是 `src/cli/web.cj` 一个文件（`AGENTS.md` 不变量 58）；`cambium serve` 仍然没有。
+
 ## 客户端契约
 
-**没有本地 HTTP 服务，也没有 `cambium serve`。** 客户端（各平台 UI 层）以**子进程**方式调用 CLI，
+**没有给客户端用的本地 HTTP API，也没有 `cambium serve`。** 客户端（各平台 UI 层）以**子进程**方式调用 CLI，
 读 `status` / `dashboard` / `milestone list` / `journal` / `docs` / `config` 的 `--json` 输出；
 写操作调用 `update` / `deep` / `track` / `git <op>` / `add` / `scan` / `milestone <子命令>`。
+（引擎自带的 `cambium web` 是只给人用的本地网页控制台，不属于客户端契约面。）
 
 `--json` CLI 与 MCP 工具输出共用同一套结构，**键名即契约**。
 其中 `status --json` 恒为 `{projects, summary, language}` envelope——单项目与多项目同形状。
@@ -610,7 +640,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
   客户端那句笼统的超时）；超时 = 结果未知，回执会明示、不要盲目重试；文件名含英文逗号的文件
   无法经 CLI `--paths a,b` 单独勾选（会明确报错而不是静默漏掉），全量提交不受影响；
   没配 git 身份时仍用占位身份 `deepgit <deepgit@local>` 提交，但回执会披露。
-- **测试基线**：`cjpm test --parallel 1` 共 837 项（graph 82 / kernel 286 / flow 103 / util 112 / cli 137 / dendro 117）。
+- **测试基线**：`cjpm test --parallel 1` 共 851 项（graph 82 / kernel 288 / flow 103 / util 115 / cli 146 / dendro 117）。
   Linux 上 `/bin/sh` 是 dash 时两条「超时必须真杀进程」的用例需要 bash（`exec -a` 是 bash 扩展），
   夹具已改为自动挑 `/bin/bash`（Linux 环境性红由 3 条降到 1 条，剩 `chflags` 那条）；`scripts/ci-check.sh` 两种工具链布局（macOS `current/envsetup.sh`、
   Linux `current/cangjie/envsetup.sh`）都认。

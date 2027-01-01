@@ -1143,35 +1143,38 @@ func testEveryTestSandboxIsRemovedInTheSameTest(): Unit {
     @Assert(leaks.size == 0)
 }
 
-/// 传输层只有两面：CLI 子进程（`--json`）与 MCP（stdio JSON-RPC）。
+/// 传输面的机器守卫：客户端契约仍是 CLI 子进程（`--json`）与 MCP（stdio JSON-RPC）两面；
+/// 唯一的 socket 例外是引擎自带的本地网页控制台（`cambium web`，2027-01-02 用户-directed：
+/// 「给引擎制作一个网页版的交互界面，只给引擎用的」），且它的网络代码只许出现在
+/// `src/cli/web.cj` 一个文件里、只许绑回环地址。
 ///
-/// 这条 lint 把「没有第三面」从一句约定变成一次构建期事实。
+/// 为什么把旧 lint（`__lintTransportLayerHasOnlyTwoSurfaces`）改成这份而不是删掉：
+///   · FFI 红线不变：`foreign` / `@C` / `dylib` / `staticlib` 仍全仓零命中（sqlite.cj 除外）；
+///   · socket API（`TcpListener` / `Socket` / `bind(` / `listen(`）仍全仓零命中，
+///     唯一豁免 `src/cli/web.cj`；且在该文件里 `0.0.0.0` 与 `listen(` 仍禁止，
+///     并强制出现回环常量与绑定调用（`WEB_BIND_HOST` 必须是 "127.0.0.1"）；
+///   · 旧的 `serve` 结构判据保留（没有 `cmdServe`——给客户端用的 HTTP API 不回来），
+///     新的网页控制台入口 `case "web"` 反向必须有（删了它 = 文档在对用户说谎）。
 ///
-/// 背景：原计划里的「进程内 FFI SDK」在仓颉 1.0.5 上**无法在宿主进程里引导运行时**
-/// （五条路径全失败于 `Check failed: runtime != nullptr`），于是**决定不做**——
-/// 不是「等材料」。决策与理由见 AGENTS.md 不变量 58。
-/// 既然是决定，就必须能被机器守住：否则半年后有人加一个 `@C` 垫片，
-/// 谁也看不出来它推翻了决策 —— 这正是本仓库反复修的那类静默漂移。
-///
-/// ⚠️ 封杀清单是**逐词量过**的，不能随手加词（2026-10-01 实测 36 个 `.cj` 剥注释后）：
-///   · 在列的：`foreign`（仓颉唯一的 FFI 声明关键字）、`@C`（唯一的 C 导出修饰符）、
-///     `dylib`、`staticlib`、`TcpListener`、`Socket`、`bind(`、`listen(`、`0.0.0.0`
-///     —— 出现次数**全部为 0**，封杀它们零假红。
+/// 封杀清单是**逐词量过**的，不能随手加词（2026-10-01 实测 36 个 `.cj` 剥注释后）：
+///   · FFI 与网络 API 的标识符在列（出现次数全部为 0，封杀它们零假红）——
+///     `foreign`（仓颉唯一的 FFI 声明关键字）、`@C`（唯一的 C 导出修饰符）、
+///     `dylib`、`staticlib`、`TcpListener`、`Socket`、`bind(`、`listen(`、`0.0.0.0`。
 ///   · **故意不在列的**：`localhost` / `127.0.0.1` / `http`
 ///     —— 它们只出现在两类地方：
 ///       ① `flow/agent.cj` 里**断言它们不存在**的那几条测试
 ///          （`@Assert(!text.contains("localhost"))`）；
-///       ② `kernel/config.cj` 里喂给「已删除的 server 块」的**遗留配置样本**。
+///       ② `kernel/config.cj` 里喂给「已删除的 server 块」的**遗留配置样本**；
+///       ③ 网页控制台自身（`web.cj` / `webui.cj`）。
 ///     按词封杀会红在**守规矩的测试**上 —— 那等于把规则的守卫当成违规者。
-///     真要开监听端口，`TcpListener` / `bind(` 这类 API 一个都跑不掉。
 ///   · 也不封 `serve` 这个词：它在代码里 23 次命中**全是** `server` / `mcpServers`
 ///     的子串（`reserve`、`server.port` …），按词封杀必假红。
-///     第三面的存在与否改用**结构判据**钉：CLI dispatch 表里不许有 `serve` 条目。
+///     客户端 API 面的存在与否改用**结构判据**钉：CLI dispatch 表里不许有 `serve` 条目。
 ///
 /// 住在 paths.cj 而不是 cli/mcp 里，是因为要用这个文件私有的
 /// `cjSourceFiles` 遍历器 —— 复制一份遍历器就是又一处会漂的副本。
 @Test
-func __lintTransportLayerHasOnlyTwoSurfaces(): Unit {
+func __lintNetworkApisStayInWebConsole(): Unit {
     let files = ArrayList<String>()
     cjSourceFiles("src", files)
     @Assert(files.size > 20)   // 确认真的读到了源码，不是空跑
@@ -1189,8 +1192,10 @@ func __lintTransportLayerHasOnlyTwoSurfaces(): Unit {
     let nBind = "bind" + "("
     let nListen = "listen" + "("
     let nAny = "0.0.0" + ".0"
-    let needles = [nForeign, nExport, nDylib, nStaticlib, nListener, nSocket, nBind, nListen, nAny]
-    let selfName = "func __lintTransport" + "LayerHasOnlyTwoSurfaces"
+    let ffiNeedles = [nForeign, nExport, nDylib, nStaticlib]
+    let netNeedles = [nListener, nSocket, nBind, nListen]
+    let selfName = "func __lintNetwork" + "ApisStayInWebConsole"
+    let webFile = "src/cli/web.cj"
 
     let hits = ArrayList<String>()
     for (f in files) {
@@ -1209,10 +1214,20 @@ func __lintTransportLayerHasOnlyTwoSurfaces(): Unit {
         match (strippedCodeSkippingFunction(f, skip)) {
             case Some(code) =>
                 for (line in code.split("\n")) {
-                    for (n in needles) {
+                    for (n in ffiNeedles) {
                         if (line.contains(n)) {
                             hits.add("${f}: 「${line.trimAscii()}」")
                         }
+                    }
+                    for (n in netNeedles) {
+                        if (line.contains(n)) {
+                            // 唯一允许：本地网页控制台（它不是客户端传输面）
+                            if (f == webFile) { continue }
+                            hits.add("${f}: 「${line.trimAscii()}」")
+                        }
+                    }
+                    if (f == webFile && (line.contains(nAny) || line.contains(nListen))) {
+                        hits.add("${f}: 「${line.trimAscii()}」")
                     }
                 }
             case None => hits.add("${f}: 剥不出纯代码（文件读不到，或排除区间算不出来）")
@@ -1220,17 +1235,30 @@ func __lintTransportLayerHasOnlyTwoSurfaces(): Unit {
     }
     if (hits.size > 0) {
         let msg = StringBuilder()
-        msg.append("src/ 里出现了 FFI 或网络出口的代码（${hits.size} 处）：\n")
+        msg.append("src/ 里出现了 FFI 或越界的网络出口代码（${hits.size} 处）：\n")
         for (h in hits) {
             msg.append("  - ${h}\n")
         }
-        msg.append("传输层只有 CLI 子进程与 MCP(stdio) 两条通道（AGENTS.md 不变量 1 与 58）。\n")
+        msg.append("客户端传输面只有 CLI 子进程与 MCP(stdio) 两条通道；唯一的 socket 例外是\n")
+        msg.append("src/cli/web.cj 里只绑 127.0.0.1 的本地网页控制台（AGENTS.md 不变量 58）。\n")
         msg.append("进程内 FFI 是**已决定不做**的事，不是待办：要改这个决定，先改不变量 58。\n")
         eprintln(msg.toString())
     }
     @Assert(hits.size == 0)
 
-    // 结构判据（替代按词封杀 serve）：CLI dispatch 表里不许出现 serve 条目。
+    // 网页控制台的边界（结构判据）：回环节点与绑定调用必须真的在 web.cj 里；
+    // 把地址换成任一别的值都会红（纯函数单测另行断言 webBindAddress 返回回环）。
+    let webClean = match (strippedCodeSkippingFunction(webFile, Option<String>.None)) {
+        case Some(c) => c
+        case None => ""
+    }
+    @Assert(webClean.size > 0)
+    @Assert(webClean.contains("WEB_BIND_HOST: String = \"127.0." + "0.1\""))
+    @Assert(webClean.contains("TcpServerSocket(bindAt: webBindAddress("))
+    @Assert(webClean.contains("func webBindAddress("))
+
+    // 结构判据（替代按词封杀 serve）：CLI dispatch 表里不许出现 serve 条目；
+    // 网页控制台入口 `case "web"` 必须在（它是对用户承诺的能力，不是可有可无）。
     let cliRaw = readFileTextChecked("src/cli/cli.cj").getOrThrow()
     var cliSt = CjStripState.Normal
     let cliClean = StringBuilder()
@@ -1241,6 +1269,7 @@ func __lintTransportLayerHasOnlyTwoSurfaces(): Unit {
         cliClean.append("\n")
     }
     @Assert(!cliClean.toString().contains("cmd" + "Serve"))
+    @Assert(cliClean.toString().contains("case \"we" + "b\" => return cmdWeb("))
     // MCP 那一条通道必须在（它是允许的两面之一，不是可有可无）
     @Assert(cliClean.toString().contains("case \"mc" + "p\""))
 }

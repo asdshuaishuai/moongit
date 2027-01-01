@@ -62,9 +62,10 @@ func testValueFlagsValueIsNeverTreatedAsProject(): Unit {
     //
     // 这个测试按行为断言，而不是抄 VALUE_FLAGS 自身 —— 抄写式断言发现不了清单缺项。
     // 新增任何 `flagValue(x, "--foo")` 时，必须把 --foo 同时加进 cases 和 VALUE_FLAGS。
-    // ⚠️ --host / --port 已从 VALUE_FLAGS 删除（本轮审查：HTTP 层遗留死 flag，
-    // 全仓零 flagValue/hasFlag 消费点）；它们现在归 testUnknownFlagsAreRejected 管 ——
+    // ⚠️ --host 已从 VALUE_FLAGS 删除（本轮审查：HTTP 层遗留死 flag，
+    // 全仓零 flagValue/hasFlag 消费点）；它现在归 testUnknownFlagsAreRejected 管 ——
     // 再传就是「未知 flag」exit 2，而不是被静默吞值。
+    // （--port 2027-01-02 起是 `cambium web` 的带值参数，在下面的 cases 里。）
     let cases: Array<String> = [
         "--name", "--depth", "--docs", "--scope", "--branch",
         "--source", "--tag", "--date", "--desc", "--out", "--message",
@@ -72,6 +73,8 @@ func testValueFlagsValueIsNeverTreatedAsProject(): Unit {
         // 成员级索引（index search / grep / impact）：值的形状恰好像项目名
         // （--lang kotlin、--glob *.kt、--context 2），漏登记就会去查叫 kotlin 的项目
         "--lang", "--context", "--glob",
+        // 网页控制台（2027-01-02）：--port 的值是数字，漏登记会被当项目名解析
+        "--port",
     ]
     for (f in cases) {
         let args = ArrayList<String>(["someproject", f, "VALUE_THAT_IS_A_PROJECT_NAME"])
@@ -685,9 +688,11 @@ func testUnknownFlagsAreRejected(): Unit {
     // 旧实现里未知 flag 落进 positionals 后被无声丢弃：
     // `cambium status --bogus` 照常 exit 0，`--limti 5` 照常用默认 20 条。
     // 打错一个字母 = 「命令成功执行，但用的是默认值」，自动化里最难查的一类。
-    // --host / --port / --open（本轮审查）：HTTP 层遗留死 flag，原先在白名单里
-    // 被静默吞值 —— 现在删出名单，必须与真·未知 flag 同判据（exit 2 + 「未知 flag」）。
-    for (bad in ["--bogus", "--limti", "--dryrun", "--jsonn", "-z", "--host", "--port", "--open"]) {
+    // --host（本轮审查）：HTTP 层遗留死 flag，原先在白名单里被静默吞值 —— 现在删出名单，
+    // 必须与真·未知 flag 同判据（exit 2 + 「未知 flag」）。
+    // ⚠️ --port / --open 2027-01-02 起是 `cambium web` 的真实参数，不再是未知 flag
+    // （web_test.cj 的 testWebCommandRejectsBadArgumentsBeforeBinding 覆盖它们的非法取值）。
+    for (bad in ["--bogus", "--limti", "--dryrun", "--jsonn", "-z", "--host"]) {
         var threw = false
         try {
             validateKnownFlags(ArrayList<String>(["status", bad]))

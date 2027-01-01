@@ -36,6 +36,7 @@ skill / 帮助 / 文档 / 版本 + 索引查询补丁）两条分支上，**尚�
 | **置信度 × 索引 × 热力图协同**：疑点带符号键（与索引同键）、孤儿与幻觉调用吃解析后的调用点、渲染过期校验、热力图定位串与复制 | `confidence gen\|query`、`render index --confidence` | v0.3.0（未发版） |
 | **品牌升级 Sylva**：引擎 Cambium（命令 `cambium`，旧名 `moongit` / `deepgit` 留软链）、置信度剥离成引擎内独立包 **Dendro**（`src/dendro`，命令 `cambium dendro …`、MCP `dendro_*`，旧名全是别名）；数据面身份不变 | `cambium dendro …`、`cambium version` | v0.3.0（未发版） |
 | **图谱产物嵌入模式 + 嵌入尺寸融合**：宿主声明配置后产物收拢外壳、改走宿主主题与控件尺寸；嵌入时按视口排布（架构图泳道折行、热力图按区域选列 / 色带包卡 / 通栏底条），视口变化重取景；`arch.json` 带 `geo`，旧形状自愈重建 | `render index\|arch`（产物自带，模板 3） | v0.3.0（未发版） |
+| **本地网页控制台**（2027-01-02，只给引擎自己用）：内嵌单页（总览 / 项目七页签 / 速度）+ 同源 JSON API；只绑 `127.0.0.1`、无 CORS、Host/Origin/Content-Type 校验；读写复用 CLI 同一批 payload 构造点与核心函数；图谱 iframe 嵌入 | `cambium web [--port N] [--open]` | 已完成（不变量 173） |
 
 ---
 
@@ -100,6 +101,22 @@ I.15 / I.17 / 1.1·1.2 / 扫描器三件），下面的「做法」都写在实�
 
 ---
 
+## 2027-01-02 引擎网页控制台批（用户：「给引擎制作一个网页版的交互界面，只给引擎用的」）
+
+| 批 | 项 | 做法（定案） | 判据 / 负控 | 状态 |
+|---|---|---|---|---|
+| G | 本地网页控制台 `cambium web` | 新增 `src/cli/web.cj`（HTTP/1.1 + 路由 + 安全边界）+ `src/cli/webui.cj`（内嵌 HTML/CSS/JS）：`cambium web [--port N] [--open]`，默认 `127.0.0.1:7777`。只绑回环（`IPSocketAddress("127.0.0.1", port)`）；Host 必须回环、无 CORS、POST 校验同源 Origin / `Sec-Fetch-Site` / `application/json`；页面三资源内嵌、无外链、CSP `default-src 'none'`；无磁盘静态路由。只读接口复用 CLI payload 构造点（抽了 `statusEnvelope` / `milestoneListEnvelope` / `journalJsonEnvelope` / `multiProjectEnvelope` 四个共用函数），写接口直接调 `runUpdate` / `runDeep` / `runTrack` / `runGitOp` / `addMilestone` / `setMilestoneStatus` / `removeMilestone` / `renderIndexCore` / `renderArchCore`。页面覆盖：总览、项目（状态 / 里程碑 / 日志 / 文档 / 提交 / 图谱 / 操作）、速度（周柱状图 + 7/28 天环比）。不是客户端契约，客户端仍只走 CLI + MCP；没有 MCP 工具/`tools --json` 条目 | `src/cli/web_test.cj` 8 条：请求解析（GET/POST/不完整/超限/非法）、查询串 UTF-8 解码、Host/Origin/Content-Type/方法拒绝、页面自包含与 CSP、JS 引用的每个 `/api/*` 在服务端有字面量、`web` 非法参数在绑定前 USAGE、真实 store 上每条读写路由与错误码（404/400/坏 body）。lint 改为 `__lintNetworkApisStayInWebConsole`：socket API 仅豁免 `src/cli/web.cj`，该文件禁 `0.0.0.0` / `listen(`，正向钉住 `WEB_BIND_HOST = "127.0.0.1"` 与 `TcpServerSocket(bindAt: webBindAddress(`，保留无 `cmdServe`、有 `case "web"`。负控真红：绑定改非回环 / 删 Origin 校验 / 删 Content-Type 校验 / 页面加外链 → 对应判据红 | 已完成 |
+| G-NC | 负控与验证 | 负控四处全真红（见左）；真机：built binary 在隔离 store 上用 curl 走通全部读写接口与四处安全拒绝（badhost 403 / evilorigin 403 / textplain 415 / goodorigin 200），headless Chromium 驱动全部视图与交互（图谱生成、快照）**零 console 异常**，逐页截图归档 `docs/web-console/` | 全量门禁（隔离 `DEEPGIT_HOME` 的 `cjpm test --parallel 1`）**851/851 全绿**（cli 146 / flow 103 / util 115 / kernel 288 / dendro 117 / graph 82）；负控 4/4 真红（绑 0.0.0.0 → lint 红；删 Origin 校验 → 403 断言红；删 Content-Type 校验 → 415 断言红；页面加外链 → 自包含断言红） | 已完成 |
+
+**取舍与已知边界**：
+- **串行处理请求**：本地单用户；代价是 `deep` / `render index` 执行期间其它标签页请求排队（接受）。
+- **控制台文案只有中文**（v1）：引擎 `config.language=en` 时数据层按英文出，但页面壳的标签仍是中文；记入后续项，不假装已多语言。
+- **没有鉴权**：只绑 `127.0.0.1`，但同机其它用户/进程仍可访问该回环端口——与「任何能跑 `cambium` 命令的本机用户」同一信任边界；不要把它当受保护服务暴露（不提供 `--host`）。
+- **写操作范围**：update / deep / track / git（status/pull/push/commit/stash/unstash/fetch）/ milestone / render / 图谱生成；**add / scan / remove 仍需 CLI**（页面空状态给出命令提示）。
+- **不做**：keep-alive / WebSocket / 并发连接池 / 前端框架与构建链（纯字符串 + 原生 fetch；JS 不用模板字符串以避开 Cangjie 字符串插值）。
+
+---
+
 ## 原路线图条目的现状
 
 ### Phase 1 — 数据深度与可靠性
@@ -109,11 +126,11 @@ I.15 / I.17 / 1.1·1.2 / 扫描器三件），下面的「做法」都写在实�
 | 1.1 | 进度差分 `diff` | 未做 | 两次快照之间的结构化 delta |
 | 1.2 | 速度追踪 `velocity` | **已交付**（2027-01-01） | `cambium velocity [项目…] [--weeks N] [--json]` + MCP `get_velocity`：ISO 周 / 自然月提交数、近 28 天逐日、7 / 28 天环比与趋势、完整周期均值；`AGENTS.md` 不变量 170。客户端的「仪表盘速度曲线图」待接 |
 | 1.3 | 子进程生命周期管理 | **已交付** | `execCapture` 超时路径杀子进程（util/exec.cj 的用例组） |
-| 1.4 | 并发 serve | **已废弃** | HTTP 服务端已整体删除；传输层只有 CLI 子进程与 MCP(stdio)，零 socket |
+| 1.4 | 并发 serve | **已废弃（并发）**；单线程只读/写串行控制台以 `cambium web` 形态部分替代（2027-01-02） | 给客户端用的 HTTP API 不回来；`cambium web` 只绑 127.0.0.1、给人在浏览器里用，串行处理请求（不变量 58 / 173） |
 | 1.5 | Linux x64 二进制 | **已交付** | release 流水线产出 `cambium-<tag>-linux-x64.tar.gz`（`AGENTS.md` 不变量 140） |
 | 1.6 | 数据导出 `export` | 形态变了 | 没有独立的 `export` 命令；每个命令都有 `--json`，`report --out` 导出 Markdown |
 | 1.7 | registry v2 | 部分交付 | 项目群（group）与标签（tags）已有；排序权重未做 |
-| 1.8 | 进度历史 HTTP API | **已废弃**（HTTP 形态） | 数据在 `journal` / MCP `get_journal` 里；没有 HTTP 端点 |
+| 1.8 | 进度历史 HTTP API | **已废弃**（HTTP 形态） | 数据在 `journal` / MCP `get_journal` 里；没有面向客户端的 HTTP 端点（本地网页控制台的 `/api/journal` 是页面私有接口，不变量 173） |
 
 ### Phase 2 — 动作扩展与自动化
 
@@ -122,7 +139,7 @@ I.15 / I.17 / 1.1·1.2 / 扫描器三件），下面的「做法」都写在实�
 | 2.1 | watch 模式 | 部分交付 | post-commit 钩子 → `track` 已有；inotify / fsevents 监听与定时 update 未做 |
 | 2.2 | 分支生命周期 | 未做 | 现有 git 操作是 pull / push / commit / stash / unstash / fetch |
 | 2.3 | 多根扫描 | **已交付** | `scan [根目录…] [--depth N] [--git-only]` |
-| 2.4 | webhook 通知 | 搁置 | 向外发 HTTP 与「零 socket」红线冲突；由上层（MCP 宿主 / 客户端）在 update 后自行通知 |
+| 2.4 | webhook 通知 | 搁置 | 向外发 HTTP 与「不跨网络 / 只绑回环」红线冲突；由上层（MCP 宿主 / 客户端）在 update 后自行通知 |
 | 2.5 | 查询语言 | 未做 | — |
 | 2.6 | 模板系统 | 未做 | — |
 | 2.7 | Windows x64 二进制 | 未做 | — |
@@ -135,8 +152,8 @@ I.15 / I.17 / 1.1·1.2 / 扫描器三件），下面的「做法」都写在实�
 | 3.1 | 远程同步协议 | 未做 | — |
 | 3.2 | 团队聚合 | 未做 | — |
 | 3.3 | review 工作流 | 未做 | — |
-| 3.4 | Web Dashboard | **已废弃** | 依赖已删除的 HTTP 服务端 |
-| 3.5 | OpenAPI 规范 | **已废弃** | 没有 HTTP API 可描述；对外契约是 CLI `--json` 与 MCP |
+| 3.4 | Web Dashboard | **已交付（引擎控制台形态，2027-01-02）** | `cambium web`（`src/cli/web.cj` + `webui.cj`）：绑定 127.0.0.1 的本地单页控制台（总览 / 项目 / 速度 / 图谱 iframe / 操作）；不是客户端契约面（不变量 173） |
+| 3.5 | OpenAPI 规范 | **已废弃** | 没有对外 HTTP API 可描述（`cambium web` 的 `/api/*` 是页面私有接口、无稳定性承诺）；对外契约是 CLI `--json` 与 MCP |
 
 ### Phase 4 — 生态与智能（未开始）
 
@@ -179,7 +196,7 @@ I.15 / I.17 / 1.1·1.2 / 扫描器三件），下面的「做法」都写在实�
 | 云服务 | 本地优先是核心价值；远程同步是协议不是服务 |
 | 实时协作编辑 | 不是 Google Docs；进度是「事实记录」不是「文档编辑」 |
 | Windows ARM64 | 需求不明确；先覆盖 x64 |
-| HTTP 服务端 | 已整体删除：进程之间用 CLI 子进程与 MCP(stdio) 通信，零 socket |
+| 给客户端 / 机器的 HTTP 服务端 | 不做：客户端用 CLI 子进程、agent 用 MCP(stdio)。唯一例外是引擎自带、只绑 `127.0.0.1`、只给人用的本地网页控制台 `cambium web`（不变量 173）；`cambium serve` 与 `/api/*` 对外契约仍然没有 |
 
 > **更正一条旧记录**：本表原来写着「内置数据库（SQLite 等）——不做」。
 > 自 2026-10-13（v0.2.0 之前）起，图库与置信度库就是单文件 SQLite

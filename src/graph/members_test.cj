@@ -665,7 +665,7 @@ def other():
     return add_argument()
 """)
     // 夹具里的注解不用 Compose 的那个：它的首两字节撞上传输层 lint 逐词封杀的 FFI 标记
-    // （util/paths.cj 的 __lintTransportLayerHasOnlyTwoSurfaces）。
+    // （util/paths.cj 的 __lintNetworkApisStayInWebConsole）。
         writeFileAtomic("${root}/c.kt", """
 package c
 

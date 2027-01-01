@@ -25,7 +25,9 @@ Cambium Engine：基于 git 历史的本地项目群进度引擎（跨平台核�
 
 > **传输层哲学：只在本机进程之间通信，不跨网络。** 引擎对客户端只暴露两条通道——
 > CLI（`cambium <命令> --json`，**以子进程方式调用**）与 MCP（`cambium mcp`，stdio JSON-RPC）。
-> **没有 HTTP 服务，没有 `cambium serve`，没有 `/api/*`。**
+> **没有给客户端用的 HTTP API，没有 `cambium serve`。**
+> 2027-01-02 起引擎另带一个只绑 `127.0.0.1`、供人直接使用的本地网页控制台 `cambium web`
+> （内嵌单页页面 + 同源 `/api/*`，**只给引擎自己用、不是客户端接口**，见不变量 58 与 173）。
 >
 > ⚠️ 早先这里写的是「只用**进程内**通信」，而同一句话下一行就写着「以子进程方式调用」——
 > 两句自相矛盾，而且「进程内」这个词把**没实现**的 FFI（同一进程、同一地址空间）
@@ -1335,8 +1337,17 @@ delegate 模式的薄适配，**不重实现**文件筛选/规则解析，也**�
     > （系统 libsqlite3 的存储层 FFI，承载 `graph db` / `confidence db` 两个单文件库）。
     > 它**不是**传输面：不连接客户端与引擎，只是引擎读写单文件存储库的系统库调用；
     > 传输层「CLI 子进程 + MCP(stdio)」的纪律原样成立。传输 lint
-    > （`__lintTransportLayerHasOnlyTwoSurfaces`）对该文件整文件豁免，豁免边界 =
+    > （旧名 `__lintTransportLayerHasOnlyTwoSurfaces`，2027-01-02 起改名
+    > `__lintNetworkApisStayInWebConsole`）对该文件整文件豁免 FFI，豁免边界 =
     > 仅此一个文件——往 sqlite.cj 之外再加任何 FFI 都必须先回到这里改决定。
+    > **2027-01-02 修正（用户-directed：「给引擎制作一个网页版的交互界面，只给引擎用的」）**：
+    > 新增 `cambium web`（`src/cli/web.cj` + 内嵌页面 `src/cli/webui.cj`）——引擎自带的本地网页控制台。
+    > 它不是客户端传输面：**只绑 `127.0.0.1`**（Host 必须回环、无 CORS、POST 校验同源 Origin /
+    > `Sec-Fetch-Site` / `Content-Type: application/json`），**客户端 / agent 仍只经 CLI 与 MCP**，
+    > 不得依赖它；也没有 MCP 工具或 `tools --json` 条目（它不是 agent 能力，不适用不变量 142）。
+    > socket API 的全仓禁令因此只开一个文件的豁免：`src/cli/web.cj`（且 `0.0.0.0` / `listen(` 仍禁止，
+    > 回环常量与绑定调用由 lint 正向钉住）；`cambium serve` 仍然没有（给客户端用的 HTTP API 不回来）。
+    > 设计取舍、安全边界与判据见不变量 173。
     这条把一个长期挂着的问题**结案**：原计划要让引擎编成 dylib、被客户端直接链接、
     在同一进程里调用（`docs/deepgit-redesign-plan.md` 的 D1）。
     在仓颉 **1.0.5** 上它做不成 —— 五条路径全部失败于 `Check failed: runtime != nullptr`：
@@ -1357,11 +1368,14 @@ delegate 模式的薄适配，**不重实现**文件筛选/规则解析，也**�
     且工具链版本明确支持这种嵌入。注意这**不是**「等材料」——
     在条件满足之前，这条路的答案是「不做」。
     ⚠️ 决定必须**被机器守住**，否则半年后有人加一个 `@C` 垫片谁也看不出来：
-      `__lintTransportLayerHasOnlyTwoSurfaces`（`util/paths.cj`）扫全部 `src/**/*.cj`，
-      禁止 `foreign` / `@C` / `dylib` / `staticlib` / `TcpListener` / `Socket` /
-      `bind(` / `listen(` / `0.0.0.0`，并用结构判据钉住 CLI 表里没有 `serve` 条目。
+      `__lintNetworkApisStayInWebConsole`（`util/paths.cj`，2027-01-02 改名）扫全部 `src/**/*.cj`：
+      禁止 `foreign` / `@C` / `dylib` / `staticlib`（sqlite.cj 除外）以及
+      `TcpListener` / `Socket` / `bind(` / `listen(` / `0.0.0.0`（仅 `src/cli/web.cj` 例外，
+      且该文件里仍禁止 `0.0.0.0` / `listen(`）；结构判据钉住 CLI 表里没有 `serve` 条目、
+      有 `case "web" => return cmdWeb(`、有 `case "mcp"`、`web.cj` 里真有
+      `WEB_BIND_HOST: String = "127.0.0.1"` 与 `TcpServerSocket(bindAt: webBindAddress(`。
       它的封杀清单是**逐词量过**的：`localhost` / `127.0.0.1` / `http` **故意不在列**
-      （它们只出现在断言自己不存在的测试与遗留配置样本里，按词封杀会红在守卫身上），
+      （它们只出现在断言自己不存在的测试、遗留配置样本与网页控制台里，按词封杀会红在守卫身上），
       `serve` 也不在列（它在代码里 23 次命中全是 `server` 的子串）。
       任何往清单里加词的动作，先用实测零命中的词。
     ⚠️ 术语纪律：**「进程内」只指 FFI 那条没做的路**。
@@ -3171,7 +3185,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上没有环境性红**（2027-01-01 起；最后一条 `chflags` 夹具已跨平台化）：全量 `cjpm test --parallel 1`
-  的验收口径是 **843/843 全绿**（2027-01-01 项目引用收紧 +3、JSON 解析器 +3），多一条红都要查。历史与处置见不变量 148。
+  的验收口径是 **851/851 全绿**（2027-01-01 项目引用收紧 +3、JSON 解析器 +3；2027-01-02 本地网页控制台 +8），多一条红都要查。历史与处置见不变量 148。
   （同日另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
 - **卷可达性预检在高负载下**：一次 `stat` 超时不再当结论（首探超时后放宽预算重试一次，不变量 169），
   以前「两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 假红」的成因已去掉。
@@ -3416,7 +3430,7 @@ C/C++ 头文件原型、接口 / 抽象方法签名、TS 重载签名：agent �
 
 ### 不变量 147 · 源码守卫是子串匹配时，夹具与注释要避开会误中的词
 
-`__lintTransportLayerHasOnlyTwoSurfaces`（util/paths.cj）逐文件找子串 `"@" + "C"`（仓颉的
+`__lintNetworkApisStayInWebConsole`（util/paths.cj，旧名 `__lintTransportLayerHasOnlyTwoSurfaces`）逐文件找子串 `"@" + "C"`（仓颉的
 FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 `@Composable`——前两个字节正好是 `@C`
 ⇒ 守卫红，而红的原因与它要防的事毫无关系（夹具已换成不撞的注解）。
 ⇒ 判据：
@@ -4157,3 +4171,49 @@ ROADMAP I.17 下半场。`util/json.cj` 的 `JsonParser`——每个 MCP 消息�
 
 ⇒ 推广：**性能批的靶子必须量出来，不能从代码形状上猜。** 这轮侦察时按「读了几遍文件」猜的三个靶子加起来不到 100ms，
 真热点是两处算法复杂度。量法：在真命令里分段打点（写文件，别 println），再看每段占总时间的比例。
+
+### 不变量 173 · 本地网页控制台：只给引擎自己用、只绑回环、页面内嵌、不是第三套契约
+
+2027-01-02 用户-directed：「给引擎制作一个网页版的交互界面，只给引擎用的」。实现是 `cambium web`
+（`src/cli/web.cj` + `src/cli/webui.cj`），**不是** Canopy 客户端的一部分，也不是给客户端的 HTTP API。
+
+- **形态**：`cambium web [--port N] [--open]`，默认 `127.0.0.1:7777`；`--port` 1..65535、无 `--host`
+  （永远只绑回环）；`--open` 尽力调 `xdg-open` / `open`，失败不致命；多出位置参数 = USAGE。
+  HTML / CSS / JS 是编译进二进制的三个同源资源（`/`、`/app.css`、`/app.js`），**没有任何磁盘静态文件路由**
+  ——不会退化成「装漏了 assets 目录就白屏」的部署形态，也没有路径穿越面。
+- **安全边界**：绑定 `IPSocketAddress("127.0.0.1", …)`；Host 必须是 `127.0.0.1` / `localhost` / `[::1]`
+  （挡 DNS rebinding）；**不开 CORS**（跨源读不到）；POST 必须 `Content-Type: application/json` 且
+  Origin 同源（缺 Origin 的本机工具放行）、`Sec-Fetch-Site` 只能是 `same-origin`/`none`；请求头 64KB、
+  body 1MB 上限；响应恒 `Cache-Control: no-store` + `X-Content-Type-Options: nosniff` +
+  `Referrer-Policy: no-referrer`；页面 CSP 为 `default-src 'none'; script-src 'self'; style-src 'self'
+  'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self'; base-uri 'none';
+  form-action 'none'`（HTML 里没有内联脚本与内联事件，JS 在外链 `/app.js` 里）；图谱页产物只加
+  `frame-ancestors 'self'`。
+- **路由只做编排，不做第二份业务**：只读 `/api/health|projects|status|dashboard|velocity|milestones|
+  journal|docs|git/log|render/check|graph`，写 `/api/update|deep|track|git|milestones|render`。
+  status / milestone list / journal 的 envelope 各自抽成一个共用构造函数（`statusEnvelope` /
+  `milestoneListEnvelope` / `journalJsonEnvelope`），CLI 的 `--json` 与控制台都调它——否则同一份键集
+  会漂成两份；velocity / git / docs / dashboard / render / update / deep / track / git / milestone
+  直接调既有核心函数。**新增能力时先问它是不是 agent 能力**：是 → 走「CLI 子命令 + MCP 工具 +
+  `tools --json`」三处同步（不变量 142）；不是（只给人看的页面动作）→ 才进 web 路由。
+- **图谱**：`/api/graph?project=&kind=index|arch` 只按项目 id 从 store 读 `render/index.html` /
+  `render/arch.html` 回吐（路径由注册表里的 id 拼，不接受任意路径）；未生成返回 404 + 自解释 HTML 页。
+- **串行处理请求的取舍**：本地单用户，一次只干一件事；串行让并发写不出现在同进程多线程里（文件锁语义与
+  CLI 一致）。代价：`deep` / `render index` 期间其它标签页请求排队——接受这个代价，不为此引入线程池。
+  连接读完即关（`Connection: close`），不做 keep-alive / WebSocket。
+- **为什么不是「又回到 2026-10-02 删掉的 HTTP 服务端」**：那次删的是**给客户端的 API 面**（`/api/*` 合同、
+  配置里的 `server` 块、`cambium serve`），客户端改走子进程后那套 API 没有消费者。这次的是引擎自己
+  的单页控制台，只绑回环、只服务自己的三个内嵌资源、没有对外契约承诺；`cambium serve` 仍然禁止
+  （lint 的结构判据保留），`/api/*` 的键名也不构成客户端契约。
+- 判据（`src/cli/web_test.cj` + `util/paths.cj` 的 lint）：请求解析（GET/POST/失败形态/超限内容长度）、
+  查询串百分号与 UTF-8 解码、Host/Origin/`Sec-Fetch-Site`/Content-Type/方法拒绝、绑定地址必须回环、
+  页面三资源自包含（无外链）、JS 引用的每个 `/api/*` 在服务端都有字面量路由、非法 `web` 参数在绑定前报
+  USAGE、真实 store 上每条读写路由的返回形状与错误码（404 NOT_FOUND / 400 USAGE / 400 坏 body）。
+  负控（真红）：把 `webBindAddress` 改成非回环 / 去掉 Origin 校验 / 去掉 Content-Type 校验 /
+  删掉页面外链 → 对应判据红。
+- 仓颉顺手记：`TcpServerSocket(bindAt: IPSocketAddress(host, port))` 可以直接绑指定回环地址（`bindAt: UInt16`
+  会绑所有网卡，**别用**）；`socket.read(buf)` 在 `readTimeout` 后就抛/返回 0，连接循环按「读到 header 结束符
+  → 再看 Content-Length 继续读」两段走；Cangjie 三元没有，`if` 表达式直接给值。
+
+⇒ 推广：**给引擎加一个「只给人用」的界面时，先想清它不是给机器/客户端的契约。** 一旦它变成第二个客户端
+通道，就得回到「决策 + lint + 三处同步清单」里；在那之前，把它钉在回环上、把页面塞进二进制、让路由只做编排。

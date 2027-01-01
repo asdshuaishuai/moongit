@@ -1144,7 +1144,7 @@ func buildModifiers(): HashMap<String, HashSet<String>> {
     tables["java"] = ["public", "private", "protected", "static", "final", "abstract", "synchronized",
         "native", "strictfp", "default", "transient", "volatile", "sealed", "non"]
     // ⚠️ 不收 Cangjie 的 FFI 声明修饰符（`foreign func`）：那类声明没有函数体，
-    // 本引擎不索引它；而且该词被源码守卫 __lintTransportLayerHasOnlyTwoSurfaces
+    // 本引擎不索引它；而且该词被源码守卫 __lintNetworkApisStayInWebConsole
     // 逐词封杀（util/paths.cj），写进词表会直接把那条 lint 打红。
     tables["cangjie"] = ["public", "private", "protected", "internal", "static", "open", "abstract",
         "const", "unsafe", "macro"]

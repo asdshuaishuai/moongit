@@ -129,8 +129,15 @@ public func printOut(line: String): Unit {
 /// 多项目 / 零个走 `{entries, count, failed}`。
 /// 恒定 envelope 的话单项目调用方还得剥一层，没必要的负担。
 public func multiProjectJson(results: ArrayList<JsonValue>): String {
+    return Json.pretty(multiProjectEnvelope(results))
+}
+
+/// [multiProjectJson] 的 JsonValue 形态（同样一份形状：单项目裸结果、多项目 / 零个走 envelope）。
+/// Web 控制台（src/cli/web.cj）要在外层继续包自己的响应对象，不能直接拼字符串——
+/// 形状只有这一处构造，免得 CLI 与网页出口各写一份再漂移。
+public func multiProjectEnvelope(results: ArrayList<JsonValue>): JsonValue {
     if (results.size == 1) {
-        return Json.pretty(results[0])
+        return results[0]
     }
     let o = Json.obj()
     Json.set(o, "results", JArr(results))
@@ -147,7 +154,7 @@ public func multiProjectJson(results: ArrayList<JsonValue>): String {
     Json.set(o, "succeeded", Json.of(results.size - failed))
     // 零个目标时 results 是空数组，**不是**空 stdout ——
     // 空串会让客户端 JSONDecoder 直接失败，而「没有项目」是合法答案。
-    return Json.pretty(o)
+    return o
 }
 
 /// 「这个结果对象是不是失败的」。

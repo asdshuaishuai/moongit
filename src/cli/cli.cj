@@ -204,6 +204,7 @@ public func main2(argv: ArrayList<String>): Int64 {
         case "dashboard" => return cmdDashboard(rest, ctx)
         case "velocity" => return cmdVelocity(rest, ctx)
         case "mcp" => return mcpRun()
+        case "web" => return cmdWeb(rest, ctx)
         case "context" => return cmdContext(rest, ctx)
         case "docs" => return cmdDocs(rest, ctx)
         case "tools" => return cmdTools(rest, ctx)
@@ -243,6 +244,8 @@ let VALUE_FLAGS: Array<String> = [
     "--lang", "--context", "--glob",
     // velocity：周窗口长度（带值 flag 不登记的话，它的值会被当成项目名）
     "--weeks",
+    // 本地网页控制台（cambium web）的监听端口
+    "--port",
     // skill graph：目标与可选置信度评估包
     "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（捆绑的 OpenCodeReview 委托模式）：这些参数原样转发给 sidecar，
@@ -281,7 +284,7 @@ let KNOWN_FLAGS: Array<String> = [
     "--violations", "--db",
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）
-    "--lang", "--context", "--glob", "--ignore-case", "-i", "--weeks",
+    "--lang", "--context", "--glob", "--ignore-case", "-i", "--weeks", "--port", "--open",
     "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（OCR 委托模式）：带值参数见 VALUE_FLAGS；这里补齐短别名与助记
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
@@ -635,6 +638,49 @@ func effectiveMilestoneStatus(project: ProjectEntry, name: String, requested: St
     return effective
 }
 
+/// 里程碑列表的取数与 JSON envelope（CLI `milestone list --json` 与 Web 控制台共用）。
+/// 取数单独抽出来是因为文本路径还要 items / orphans / excludedDisabled，
+/// 而 JSON 形状只应有一个构造点（两边各拼一份必然漂）。
+func milestoneListOf(projects: ArrayList<ProjectEntry>): (ArrayList<JsonValue>, ArrayList<Milestone>, Int64, String, Int64) {
+    // 读一次、带健康度，避免下面 milestonesFor 再读一遍把健康度丢掉
+    let (allMs, msHealth) = loadMilestonesChecked()
+    let sel = milestoneListSelection(projects, allMs)
+    let items = ArrayList<JsonValue>()
+    for (m in sel.matched) {
+        let mp = m[0]
+        let ms = m[1]
+        items.add(milestoneJson(mp, milestoneProgress(ms, mp.path, "")))
+    }
+    return (items, sel.orphans, sel.excludedDisabled, storeHealthLabel(msHealth), allMs.size)
+}
+
+/// 里程碑列表 envelope：空数组 + storeHealth=corrupt 与「真的没有里程碑」必须可区分；
+/// 孤儿与已停用条数恒发（与 dashboard.counts 同名同义）。
+func milestoneListEnvelope(items: ArrayList<JsonValue>, orphans: ArrayList<Milestone>, excludedDisabled: Int64, msLabel: String, readCount: Int64): JsonValue {
+    let o = Json.obj()
+    Json.set(o, "milestones", JArr(items))
+    Json.set(o, "storeHealth", Json.of(msLabel))
+    Json.set(o, "readCount", Json.of(readCount))
+    // 孤儿必须进 envelope。客户端若只渲染 milestones 数组，
+    // 就会继续对用户说「你没有里程碑」。
+    let orphanArr = ArrayList<JsonValue>()
+    for (m in orphans) {
+        let oj = Json.obj()
+        Json.set(oj, "id", Json.of(m.id))
+        Json.set(oj, "projectId", Json.of(m.projectId))
+        Json.set(oj, "name", Json.of(m.name))
+        Json.set(oj, "description", Json.of(m.description))
+        Json.set(oj, "targetDate", Json.of(m.targetDate))
+        Json.set(oj, "status", Json.of(m.status))
+        Json.set(oj, "orphaned", Json.of(true))
+        orphanArr.add(oj)
+    }
+    Json.set(o, "orphaned", JArr(orphanArr))
+    // 已停用项目的条数恒发，与 dashboard.counts.excludedDisabled 同名同义。
+    Json.set(o, "excludedDisabled", Json.of(excludedDisabled))
+    return o
+}
+
 func cmdMilestone(rest: ArrayList<String>, ctx: CliContext): Int64 {
     let refs = positionalsOnly(rest, VALUE_FLAGS)
     let msl = loadConfig().language
@@ -704,47 +750,9 @@ func cmdMilestone(rest: ArrayList<String>, ctx: CliContext): Int64 {
                         projects.add(p)
                     }
             }
-            let items = ArrayList<JsonValue>()
-            // 读一次、带健康度，避免下面 milestonesFor 再读一遍把健康度丢掉
-            let (allMs, msHealth) = loadMilestonesChecked()
-            let sel = milestoneListSelection(projects, allMs)
-            let excludedDisabled = sel.excludedDisabled
-            let orphans = sel.orphans
-            for (m in sel.matched) {
-                let mp = m[0]
-                let ms = m[1]
-                items.add(milestoneJson(mp, milestoneProgress(ms, mp.path, "")))
-            }
-
-            let msLabel = storeHealthLabel(msHealth)
+            let (items, orphans, excludedDisabled, msLabel, readCount) = milestoneListOf(projects)
             if (ctx.json) {
-                let arr = JArr(items)
-                let o = Json.obj()
-                Json.set(o, "milestones", arr)
-                // 恒发：空数组 + storeHealth=corrupt 与「真的没有里程碑」
-                // 在下游必须能被区分开，否则客户端会显示「还没设里程碑」
-                Json.set(o, "storeHealth", Json.of(msLabel))
-                Json.set(o, "readCount", Json.of(allMs.size))
-                // 孤儿必须进 envelope。客户端若只渲染 milestones 数组，
-                // 就会继续对用户说「你没有里程碑」。
-                let orphanArr = ArrayList<JsonValue>()
-                for (m in orphans) {
-                    let oj = Json.obj()
-                    Json.set(oj, "id", Json.of(m.id))
-                    Json.set(oj, "projectId", Json.of(m.projectId))
-                    Json.set(oj, "name", Json.of(m.name))
-                    Json.set(oj, "description", Json.of(m.description))
-                    Json.set(oj, "targetDate", Json.of(m.targetDate))
-                    Json.set(oj, "status", Json.of(m.status))
-                    Json.set(oj, "orphaned", Json.of(true))
-                    orphanArr.add(oj)
-                }
-                Json.set(o, "orphaned", JArr(orphanArr))
-                // 已停用项目的条数恒发，与 dashboard.counts.excludedDisabled 同名同义。
-                // 少了它，客户端同时读这两个接口时会拿到
-                // 「列表 2 条 / dashboard 进行中 1」这种互相矛盾的结论而无法解释。
-                Json.set(o, "excludedDisabled", Json.of(excludedDisabled))
-                printOut(Json.pretty(o))
+                printOut(Json.pretty(milestoneListEnvelope(items, orphans, excludedDisabled, msLabel, readCount)))
                 // 存储损坏时不能 exit 0：与「没有里程碑」在退出码上必须可区分
                 return (if (msLabel == "ok") { 0 } else { 1 })
             }
@@ -4890,6 +4898,7 @@ func printHelp(): Unit {
         printOut("  tools                    Print the agent tool manifest (JSON)")
         printOut("  agent capabilities       Print transports, graph framework and canonical tool registry (JSON)")
         printOut("  mcp                      Run as an MCP server (stdio JSON-RPC; for Claude and other agent hosts)")
+        printOut("  web [--port N] [--open]  Local web console for the engine (127.0.0.1 only; --open launches the browser)")
         printOut("  skill <print|graph|install>  Print/install the agent Skill pack; graph accepts --target codegraph|architecture and --confidence-evaluation on|off")
         printOut("  report [project] [--out F]  Export a Markdown progress report")
         printOut("  graph [overview|tree|symbol|impact|arch|functions] [project]")
@@ -4972,6 +4981,7 @@ func printHelp(): Unit {
     printOut("  tools                    输出 agent 工具清单（JSON）")
     printOut("  agent capabilities       输出传输面、图谱生成框架与唯一工具注册表（JSON）")
     printOut("  mcp                      以 MCP 服务器运行（stdio JSON-RPC；供 Claude 等 agent 宿主接入）")
+    printOut("  web [--port N] [--open]  引擎的本地网页控制台（仅 127.0.0.1；--open 顺便打开浏览器）")
         printOut("  skill <print|graph|install>    输出/安装 agent Skill 教学包；graph 支持 --target codegraph|architecture 与 --confidence-evaluation on|off")
     printOut("  report [项目] [--out F]  导出 Markdown 进度报告")
     printOut("  graph [overview|tree|symbol|impact|arch|confidence|patchconf] [项目]")
@@ -5502,27 +5512,34 @@ func cmdScan(rest: ArrayList<String>, ctx: CliContext): Int64 {
     return 0
 }
 
+/// `status --json` 的恒定 envelope（CLI 与 Web 控制台共用这一个构造点）。
+/// 恒定 envelope 形状：单项目/零项目/全部停用也与多项目一致（客户端契约）；
+/// summary 必须始终写入：早退会让 stdout 为空导致客户端 JSONDecoder 失败，
+/// 条件写入则会在全部停用时缺键。groupSummary 对空列表产出全零但完整的 summary。
+/// 返回 (payload, exitCode)：全部采集失败时 exit code 非 0。
+func statusEnvelope(targets: ArrayList<ProjectEntry>, config: Config): (JsonValue, Int64) {
+    let statuses = allProjectStatuses(targets, config, false)
+    let o = Json.obj()
+    Json.set(o, "projects", JArr(statuses))
+    let sum = groupSummary(statuses, config)
+    Json.set(o, "summary", sum)
+    // 恒发，与 Web 控制台 /api/status 同构。
+    // 原来只有 HTTP 侧有（http.cj 的 status 路由），CLI 侧没有，
+    // 于是同一份契约的顶层键随出口变化：严格 schema 校验的客户端
+    // 在 CLI 下会因缺键失败，宽松的则两边行为不一致。
+    // 值就在 config.language（cmdStatus 开头已加载）。
+    Json.set(o, "language", Json.of(config.language))
+    return (o, groupExitCode(Json.intAt(sum, "projectCount", 0), Json.intAt(sum, "listedProjects", 0)))
+}
+
 func cmdStatus(rest: ArrayList<String>, ctx: CliContext): Int64 {
     let targets = resolveTargets(rest, true)
     let config = loadConfig()
     if (ctx.json) {
-        // 恒定 envelope 形状：单项目/零项目/全部停用也与多项目一致（客户端契约）
-        // summary 必须始终写入：早退会让 stdout 为空导致客户端 JSONDecoder 失败，
-        // 条件写入则会在全部停用时缺键。groupSummary 对空列表产出全零但完整的 summary。
-        let statuses = allProjectStatuses(targets, config, false)
-        let o = Json.obj()
-        Json.set(o, "projects", JArr(statuses))
-        let sum = groupSummary(statuses, config)
-        Json.set(o, "summary", sum)
-        // 恒发，与 HTTP /api/status 同构。
-        // 原来只有 HTTP 侧有（http.cj 的 status 路由），CLI 侧没有，
-        // 于是同一份契约的顶层键随出口变化：严格 schema 校验的客户端
-        // 在 CLI 下会因缺键失败，宽松的则两边行为不一致。
-        // 值就在 config.language（cmdStatus 开头已加载）。
-        Json.set(o, "language", Json.of(config.language))
+        let (o, rc) = statusEnvelope(targets, config)
         printOut(Json.pretty(o))
         // 全部采集失败时不能 exit 0
-        return groupExitCode(Json.intAt(sum, "projectCount", 0), Json.intAt(sum, "listedProjects", 0))
+        return rc
     }
     if (targets.size == 0) {
         Log.info(T("No projects registered yet.", "尚未注册任何项目。"))
@@ -5942,44 +5959,18 @@ func deepResultToJson(r: DeepResult): JsonValue {
 /// 把上限当全量的又一例，且散成两个字面量 —— 抄多处就漏一处的最小复现。
 let JOURNAL_DEFAULT_LIMIT: Int64 = 20
 
-func cmdJournal(rest: ArrayList<String>, ctx: CliContext): Int64 {
-    let targets = resolveTargets(rest, true)
-    let jl = loadConfig().language
-    var branch = ""
-    match (flagValue(rest, "--branch")) {
-        case Some(b) => branch = b
-        case None => ()
-    }
-    var limit: Int64 = JOURNAL_DEFAULT_LIMIT
-    match (flagValue(rest, "--limit")) {
-        case Some(v) =>
-            // 旧实现解析失败与传负数都静默回落：--limit abc 当成 20，
-            // --limit -5 传下去让 readJournal 返回空列表，用户看到「暂无记录」，
-            // 与「这个项目真的没有记录」无法区分。
-            limit = parseIntStrict(v, "--limit")
-            if (limit <= 0) {
-                throw DgError.usage(T("--limit expects a positive integer: ${v}", "--limit 需要正整数：${v}"))
-            }
-        case None => ()
-    }
+/// `journal --json` 的 envelope 构造（CLI 与 Web 控制台共用这一个构造点）。
+/// 返回 (envelope, badLines, windowExhaustedEmpty, windowExhaustedPartial)：
+/// 坏行与窗口耗尽仍走 stderr 告警，由调用方决定怎么打。
+///
+/// ⚠️ 必须是 envelope，不能是裸数组：limit 是否生效、windowExhausted（「最近 limit
+/// 条里没有，更早处可能有」与「这个分支没有记录」在裸数组里同构）、badLines
+/// 这三件读出口必须知道的事实都要有地方放；键恒发，消费方不必写两套解码分支。
+func journalJsonEnvelope(targets: ArrayList<ProjectEntry>, branch: String, limit: Int64): (JsonValue, Int64, ArrayList<String>, ArrayList<String>) {
     let jsonEntries = ArrayList<JsonValue>()
     // 窗口耗尽的项目要单独收集，**收集**是为了 JSON 出口最后能按项目分别说清。
     // 必须区分「一条没捞到」和「捞到 limit 条但更早处还有」——
     // 两种情况处置不同，合成一句话就会出现「明明返回了 3 条却说没有条目」这种反向谎报。
-    //
-    // ⚠️ 2026-10-01 订正：这段原来写的是「这个 JSON 路径输出的是**裸数组**
-    // （消费方按数组解析），没法往里塞 envelope 字段，所以走 stderr 告警披露」。
-    // 那是**过期的**，而且与同一个函数下面 150 行处的注释直接矛盾
-    // （那里写着「⚠️ 必须是 envelope，不能是裸数组」并真的建了 envelope）。
-    // 实际输出（实测 `journal --json` 顶层键）：
-    //     branchWindowExhausted / branches / entries / limit / projects
-    //     / unparsableLines / windowExhausted
-    // 留着那条过期注释的危害不是「描述不准」：它紧挨着下面这三个变量的声明，
-    // 而这三个变量**正是为了 envelope 才存在的** —— 下一个读到这里的人
-    // 会得出「envelope 里放不下，只能走 stderr」这个**与事实相反**的结论，
-    // 然后照着它把已修好的披露又删回去。
-    // 教训与 `docs/deepgit-redesign-plan.md` 里那段过期声明同一类：
-    // **解释性注释是最容易腐烂的一类代码**，改了行为必须回头改它。
     let windowExhaustedEmpty = ArrayList<String>()
     let windowExhaustedPartial = ArrayList<String>()
     // 窗口级耗尽要跨项目累加（#189）：上面两个 list 只装**按分支过滤**时耗尽的项目，
@@ -6000,35 +5991,105 @@ func cmdJournal(rest: ArrayList<String>, ctx: CliContext): Int64 {
         }
         badLines += bad
         let filtered = entries
-        if (ctx.json) {
-            // 收集而不是就地打印：旧实现在项目循环里逐个 printOut 数组，
-            // 于是 `cambium journal --json`（不指定项目 → 默认全部项目）
-            // 会输出 N 个首尾相接的 JSON 数组，整份 stdout 非法，任何 JSONDecoder 都解不出来。
-            // 归属不用我们补：readJournal 的条目本来就带 project / projectId 字段，
-            // 所以单项目输出与旧版字节一致，多项目则靠该字段区分来源。
-            // 顺带把 limit 施加到 JSON 路径 —— 以前只有文本分支做截断，
-            // 导致 `journal --json` 每个项目返回的条数是文本模式的 4 倍。
-            if (windowExhausted && branch.size > 0) {
-                if (filtered.size == 0) {
-                    windowExhaustedEmpty.add(p.name)
-                } else {
-                    windowExhaustedPartial.add(p.name)
-                }
+        // 收集而不是就地打印：旧实现在项目循环里逐个 printOut 数组，
+        // 于是 `cambium journal --json`（不指定项目 → 默认全部项目）
+        // 会输出 N 个首尾相接的 JSON 数组，整份 stdout 非法，任何 JSONDecoder 都解不出来。
+        // 归属不用我们补：readJournal 的条目本来就带 project / projectId 字段，
+        // 所以单项目输出与旧版字节一致，多项目则靠该字段区分来源。
+        // 顺带把 limit 施加到 JSON 路径 —— 以前只有文本分支做截断，
+        // 导致 `journal --json` 每个项目返回的条数是文本模式的 4 倍。
+        if (windowExhausted && branch.size > 0) {
+            if (filtered.size == 0) {
+                windowExhaustedEmpty.add(p.name)
+            } else {
+                windowExhaustedPartial.add(p.name)
             }
-            var taken: Int64 = 0
-            for (e in filtered) {
-                if (taken >= limit) {
-                    break
-                }
-                // 走 journalEntryJson（与 status --json 内嵌的 journal 同一份构造）。
-                // 原来这里是 `jsonEntries.add(e)` 存储原样，而 status 那边是
-                // 手挑的 9 键投影 —— 同一份形状约定抄两处、其中一处有损，
-                // 这个引擎已经栽到第 8 例。
-                jsonEntries.add(journalEntryJson(e))
-                taken += 1
-            }
-            continue
         }
+        var taken: Int64 = 0
+        for (e in filtered) {
+            if (taken >= limit) {
+                break
+            }
+            // 走 journalEntryJson（与 status --json 内嵌的 journal 同一份构造）。
+            // 原来这里是 `jsonEntries.add(e)` 存储原样，而 status 那边是
+            // 手挑的 9 键投影 —— 同一份形状约定抄两处、其中一处有损，
+            // 这个引擎已经栽到第 8 例。
+            jsonEntries.add(journalEntryJson(e))
+            taken += 1
+        }
+    }
+    let o = Json.obj()
+    Json.set(o, "entries", JArr(jsonEntries))
+    // 恒发：消费方必须能自证「这个数字是窗口，不是全量」
+    Json.set(o, "limit", Json.of(limit))
+    Json.set(o, "branches", Json.of(if (branch.isEmpty()) { "*" } else { branch }))
+    Json.set(o, "projects", Json.of(targets.size))
+    // 坏行数与窗口耗尽：按恒发处理，不能「有才带」——
+    // 键出现与否取决于数据，消费方就得写两套解码分支。
+    Json.set(o, "unparsableLines", Json.of(badLines))
+    // ⚠️ 窗口级耗尽必须**独立**于分支级那个 map（缺陷 #189）。
+    // `branchWindowExhausted` 只装按分支过滤时耗尽的分支，
+    // 无过滤读取时它恒为 `{}` —— 于是 `journal --limit 3` 配 12 条记录，
+    // 消费方看到「limit=3、耗尽集合为空」，两种读法都成立：
+    // 「一共 3 条」和「只给了 3 条」。只有 limit 这一个数字无法自证。
+    Json.set(o, "windowExhausted", Json.of(windowExhaustedAny))
+    // 分支级窗口耗尽要按项目说清是「一条没捞到」还是「捞满了但更早处还有」——
+    // 两种情况处置不同，合成一个布尔会反向谎报。
+    let exhaustedObj = Json.obj()
+    for (name in windowExhaustedEmpty) {
+        Json.set(exhaustedObj, name, Json.of("none-in-window"))
+    }
+    for (name in windowExhaustedPartial) {
+        Json.set(exhaustedObj, name, Json.of("window-full"))
+    }
+    Json.set(o, "branchWindowExhausted", exhaustedObj)
+    return (o, badLines, windowExhaustedEmpty, windowExhaustedPartial)
+}
+
+/// 日志窗口耗尽/坏行的 stderr 告警（JSON 出口与文本出口同一口径）。
+func journalWarnJson(branch: String, limit: Int64, badLines: Int64, emptyNames: ArrayList<String>, partialNames: ArrayList<String>): Unit {
+    if (badLines > 0) {
+        Log.warn(journalBadLineNoteText(badLines))
+    }
+    if (!emptyNames.isEmpty()) {
+        Log.warn("${journalWindowNoteText(branch, limit, 0, true, "--limit")}（${joinStrings(emptyNames, "、")}）")
+    }
+    if (!partialNames.isEmpty()) {
+        Log.warn("${journalWindowNoteText(branch, limit, limit, true, "--limit")}（${joinStrings(partialNames, "、")}）")
+    }
+}
+
+func cmdJournal(rest: ArrayList<String>, ctx: CliContext): Int64 {
+    let targets = resolveTargets(rest, true)
+    let jl = loadConfig().language
+    var branch = ""
+    match (flagValue(rest, "--branch")) {
+        case Some(b) => branch = b
+        case None => ()
+    }
+    var limit: Int64 = JOURNAL_DEFAULT_LIMIT
+    match (flagValue(rest, "--limit")) {
+        case Some(v) =>
+            // 旧实现解析失败与传负数都静默回落：--limit abc 当成 20，
+            // --limit -5 传下去让 readJournal 返回空列表，用户看到「暂无记录」，
+            // 与「这个项目真的没有记录」无法区分。
+            limit = parseIntStrict(v, "--limit")
+            if (limit <= 0) {
+                throw DgError.usage(T("--limit expects a positive integer: ${v}", "--limit 需要正整数：${v}"))
+            }
+        case None => ()
+    }
+    if (ctx.json) {
+        let (o, badLines, emptyNames, partialNames) = journalJsonEnvelope(targets, branch, limit)
+        journalWarnJson(branch, limit, badLines, emptyNames, partialNames)
+        printOut(Json.pretty(o))
+        return 0
+    }
+    var badLines = 0
+    for (p in targets) {
+        let (entries, bad, windowExhausted) = readJournalForBranch(p.id, branch, limit)
+        badLines += bad
+        let filtered = entries
         printOut(T("# ${p.name} progress log${if (branch.size > 0) { " (branch ${branch})" } else { "" }}", "# ${p.name} 进度日志${if (branch.size > 0) { "（分支 ${branch}）" } else { "" }}"))
         printOut("")
         if (filtered.size == 0) {
@@ -6080,56 +6141,9 @@ func cmdJournal(rest: ArrayList<String>, ctx: CliContext): Int64 {
             printOut("（${partNote}）")
         }
     }
-    // 坏行提示走 stderr，不污染 stdout 的 JSON
+    // 坏行提示走 stderr，不污染 stdout
     if (badLines > 0) {
         Log.warn(journalBadLineNoteText(badLines))
-    }
-    if (!windowExhaustedEmpty.isEmpty()) {
-        Log.warn("${journalWindowNoteText(branch, limit, 0, true, "--limit")}（${joinStrings(windowExhaustedEmpty, "、")}）")
-    }
-    if (!windowExhaustedPartial.isEmpty()) {
-        Log.warn("${journalWindowNoteText(branch, limit, limit, true, "--limit")}（${joinStrings(windowExhaustedPartial, "、")}）")
-    }
-    if (ctx.json) {
-        // ⚠️ 必须是 envelope，不能是裸数组。
-        //
-        // 原来输出裸数组，于是三件**读出口必须知道**的事实全放不下，
-        // 只能走 stderr 告警 —— 而 JSON 消费方不读 stderr：
-        //   1. 生效的 limit：实测 26 个提交的项目，`journal --json` 给 20 条，
-        //      消费方无法知道「20」是全部还是被砍过的窗口
-        //   2. windowExhausted：「最近 limit 条里没有，更早处可能有」与
-        //      「这个分支没有记录」在裸数组里完全同构
-        //   3. badLines：日志里有解析不了的行
-        // HTTP 出口早就是 {project, entries, limit, branchWindowExhausted,
-        // unparsableLines, note}，两边披露能力不对等。
-        //
-        // 这是「把上限当全量」的第 N 次，也是本引擎最顽固的一族。
-        let o = Json.obj()
-        Json.set(o, "entries", JArr(jsonEntries))
-        // 恒发：消费方必须能自证「这个数字是窗口，不是全量」
-        Json.set(o, "limit", Json.of(limit))
-        Json.set(o, "branches", Json.of(if (branch.isEmpty()) { "*" } else { branch }))
-        Json.set(o, "projects", Json.of(targets.size))
-        // 坏行数与窗口耗尽：按恒发处理，不能「有才带」——
-        // 键出现与否取决于数据，消费方就得写两套解码分支。
-        Json.set(o, "unparsableLines", Json.of(badLines))
-        // ⚠️ 窗口级耗尽必须**独立**于分支级那个 map（缺陷 #189）。
-        // `branchWindowExhausted` 只装按分支过滤时耗尽的分支，
-        // 无过滤读取时它恒为 `{}` —— 于是 `journal --limit 3` 配 12 条记录，
-        // 消费方看到「limit=3、耗尽集合为空」，两种读法都成立：
-        // 「一共 3 条」和「只给了 3 条」。只有 limit 这一个数字无法自证。
-        Json.set(o, "windowExhausted", Json.of(windowExhaustedAny))
-        // 分支级窗口耗尽要按项目说清是「一条没捞到」还是「捞满了但更早处还有」——
-        // 两种情况处置不同，合成一个布尔会反向谎报。
-        let exhaustedObj = Json.obj()
-        for (name in windowExhaustedEmpty) {
-            Json.set(exhaustedObj, name, Json.of("none-in-window"))
-        }
-        for (name in windowExhaustedPartial) {
-            Json.set(exhaustedObj, name, Json.of("window-full"))
-        }
-        Json.set(o, "branchWindowExhausted", exhaustedObj)
-        printOut(Json.pretty(o))
     }
     return 0
 }
