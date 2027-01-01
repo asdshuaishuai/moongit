@@ -3183,8 +3183,13 @@ func renderIndexCore(p: ProjectEntry, wantConf: Bool, force: Bool, outPath: Stri
     // staleConfidence 就在描述一份不是这次请求的产物。
     var reuse = false
     let payloadGen = Json.strAt(payload, "generatedAt", "")
+    // 旧产物只读一次：复用判定要读它，复用时回执 / 导出要的就是它的原文。原来复用分支再 readFileTextOr 读一遍——
+    // gameflow 的产物 18MB，读两遍 = 读两遍 + 解两遍（I.17）。判定与回执用同一份原文，也不会出现
+    // 「判定时是 A、回执时磁盘上换成 B」的错位。
+    var oldHtmlOpt: Option<String> = None<String>
     if (!force && payloadCount >= 0 && !payloadGen.isEmpty() && fileExists(renderPath)) {
-        match (readFileText(renderPath)) {
+        oldHtmlOpt = readFileText(renderPath)
+        match (oldHtmlOpt) {
             case Some(oldHtml) =>
                 match (renderIndexEmbeddedUpdateCount(oldHtml)) {
                     case Some(oldCount) =>
@@ -3204,7 +3209,7 @@ func renderIndexCore(p: ProjectEntry, wantConf: Bool, force: Bool, outPath: Stri
         staleNote = confidenceStaleNote(confSnapCount, payloadCount)
     }
     if (reuse) {
-        html = readFileTextOr(renderPath, "")
+        html = oldHtmlOpt.getOrThrow()
     } else {
         html = renderIndexHtml(payload, confOpt, en, confMissing, confStaleNote: staleNote,
                                confTag: confTag)
@@ -3341,8 +3346,11 @@ func renderArchCore(p: ProjectEntry, force: Bool, outPath: String): JsonValue {
     // ③ 复用判定（与 renderIndexCore 同一格式的一对读写：
     // renderArchHtml 内嵌标记，renderIndexEmbeddedUpdateCount/GeneratedAt 读回）
     var reuse = false
+    // 旧产物只读一次（与 renderIndexCore 同理，I.17）
+    var oldHtmlOpt: Option<String> = None<String>
     if (!force && payloadCount >= 0 && !payloadGen.isEmpty() && fileExists(renderPath)) {
-        match (readFileText(renderPath)) {
+        oldHtmlOpt = readFileText(renderPath)
+        match (oldHtmlOpt) {
             case Some(oldHtml) =>
                 match (renderIndexEmbeddedUpdateCount(oldHtml)) {
                     case Some(oldCount) =>
@@ -3357,7 +3365,7 @@ func renderArchCore(p: ProjectEntry, force: Bool, outPath: String): JsonValue {
     }
     var html = ""
     if (reuse) {
-        html = readFileTextOr(renderPath, "")
+        html = oldHtmlOpt.getOrThrow()
     } else {
         html = renderArchHtml(payloadText, en)
         writeFileAtomic(renderPath, html)

@@ -541,6 +541,11 @@ class JsonParser {
     func object(): Option<JsonValue> {
         this.bump()  // {
         let m = ArrayList<(String, JsonValue)>()
+        // 重复键的索引：键 → 它在 m 里的下标。下面的「就地替换」原来每收一个键就从 m 头上线性扫一遍，
+        // 键多的对象就是 O(k²)：gameflow 的 index.json 里 functionGraph.codeSnippets 有 6344 个键，
+        // 一趟就是约 2000 万次字符串比较——实测 `render index` 复用路径的 Json.parse 5.9 秒里约 4.5 秒在这一行。
+        // 哈希索引让「查重复键」回到常数；m 仍是按首次出现顺序排列的 pair 列表，表示不变。
+        let seen = HashMap<String, Int64>()
         this.skipWs()
         match (this.peek()) {
             case Some(c) =>
@@ -584,16 +589,11 @@ class JsonParser {
                             // 这里**不报错**：主流解析器都接受这个文件，
                             // Cambium 若独独拒绝，就成了唯一读不出的那个工具。
                             // 真正要消除的是「读法不一致」，而不是文件本身。
-                            var replaced = false
-                            for (i in 0..m.size) {
-                                if (m[i][0] == key) {
-                                    m[i] = (key, v)
-                                    replaced = true
-                                    break
-                                }
-                            }
-                            if (!replaced) {
-                                m.add((key, v))
+                            match (seen.get(key)) {
+                                case Some(i) => m[i] = (key, v)
+                                case None =>
+                                    seen.add(key, Int64(m.size))
+                                    m.add((key, v))
                             }
                         case None => return None
                     }
@@ -655,6 +655,28 @@ class JsonParser {
                     return None
                 }
             case None => return None
+        }
+        // 没有转义、没有控制字符的字符串（绝大多数）：一口气扫到闭引号，整段切片一次 fromUtf8，不过 StringBuilder。
+        // 多字节序列的每个字节都 ≥ 0x80，不可能是引号 / 反斜杠 / 控制字符，所以这里不必逐个解码；
+        // UTF-8 合法性交给 fromUtf8（实测严格：overlong / 代理区 / 截断都抛），抛了由 Json.parse 的 try/catch 回 None——
+        // 与下面逐码点路径的结论一致。扫到反斜杠 / 控制字符 / 文件尾就原路落回通用循环（位置没动）。
+        var j = this.pos
+        var direct = false
+        while (j < this.b.size) {
+            let d = this.b[j]
+            if (d == 0x22u8) {
+                direct = true
+                break
+            }
+            if (d == 0x5cu8 || d < 0x20u8) {
+                break
+            }
+            j += 1
+        }
+        if (direct) {
+            let whole = String.fromUtf8(this.b[this.pos..j])
+            this.pos = j + 1
+            return Some(whole)
         }
         let sb = StringBuilder()
         var done = false
@@ -731,7 +753,21 @@ class JsonParser {
                     } else if (c < 0x20u8) {
                         return None
                     } else if (c < 0x80u8) {
-                        sb.append(Rune(UInt32(c)).toString())
+                        // 普通 ASCII **成段**追加（I.17 下半场）。原来每个字节都 `Rune(c).toString()` 再 append：
+                        // 一次小字符串分配 + 一次拷贝，18MB 的 index.json 就是约 1800 万次——实测分段，
+                        // `render index` 复用路径里 Json.parse 占 7.6–7.9 秒里的 98%（读文件 27ms、自愈 20ms、复用判定 80ms）。
+                        // 一段里没有引号 / 反斜杠 / 控制字符 / 多字节序列，直接按字节切片一次 fromUtf8（ASCII 恒是合法 UTF-8）。
+                        let start = this.pos - 1
+                        var j = this.pos
+                        while (j < this.b.size) {
+                            let d = this.b[j]
+                            if (d == 0x22u8 || d == 0x5cu8 || d < 0x20u8 || d >= 0x80u8) {
+                                break
+                            }
+                            j += 1
+                        }
+                        sb.append(String.fromUtf8(this.b[start..j]))
+                        this.pos = j
                     } else {
                         // UTF-8 多字节：回退一个字节，按 (bytes, offset) 解码。
                         // ⚠️ 不要把剩下的数组切片传下去（M22）：runeFromUtf8 最多
@@ -1541,4 +1577,287 @@ func testRuneFromUtf8AtRejectsOverlongAndSurrogates(): Unit {
     // 解析侧与解码口径一致：中文串照常解出，转义 NUL 也合法（它与 UTF-8 无关）
     @Assert(Json.parse("\"\\u0000\"").isSome())
     @Assert(Json.parse("[\"中\"]").isSome())
+}
+
+// ------------------------------ I.17 下半场：解析器的两处热点 ------------------------------
+//
+// gameflow 的 index.json 18MB：`render index` 复用路径里 Json.parse 实测 5.9 秒（整条命令的 98%），分段量下来两处：
+//   ① 重复键的「就地替换」每收一个键都从头线性扫 pair 列表——键多的对象 O(k²)
+//      （functionGraph.codeSnippets 6344 个键 ⇒ 约 2000 万次字符串比较，约 4.5 秒）；
+//   ② 字符串扫描每个 ASCII 字节都 `Rune(c).toString()` 再 append——一次分配 + 一次拷贝，1800 万次。
+// 改成：① 哈希索引查重复键（表示不变：仍按首次出现顺序排列的 pair 列表）；② 无转义的字符串整段切片一次
+// fromUtf8，有转义的成段追加。改完同一条命令 user 5.9s → 2.0s、wall 4.1s → 1.45s（安静时）。
+// 判据三层：解析结果与**独立于解析器**的编码器互逆（正确性）；重复键语义不变（既有判据）；两条性能比例（负控要红）。
+
+/// 测试一侧的 JSON 字符串编码器——独立于解析器的那一侧。引号 / 反斜杠 / \n \t \r 用短转义，其余控制字符 \u00XX，
+/// 非 ASCII 原样 UTF-8；[escapeUnicode] 为 true 时全部写成 \uXXXX（增补平面写成代理对，Python json.dumps 的默认形态）。
+func oracleJsonString(s: String, escapeUnicode: Bool): String {
+    let sb = StringBuilder()
+    sb.append("\"")
+    for (r in s.runes()) {
+        let cp = UInt32(r)
+        if (cp == 0x22u32) {
+            sb.append("\\\"")
+        } else if (cp == 0x5cu32) {
+            sb.append("\\\\")
+        } else if (cp == 0x0au32) {
+            sb.append("\\n")
+        } else if (cp == 0x09u32) {
+            sb.append("\\t")
+        } else if (cp == 0x0du32) {
+            sb.append("\\r")
+        } else if (cp < 0x20u32) {
+            sb.append("\\u00")
+            sb.append(hexPad(cp, 2))
+        } else if (escapeUnicode && cp >= 0x80u32) {
+            if (cp >= 0x10000u32) {
+                let v = cp - 0x10000u32
+                sb.append("\\u")
+                sb.append(hexPad(0xd800u32 + (v >> 10), 4))
+                sb.append("\\u")
+                sb.append(hexPad(0xdc00u32 + (v & 0x3ffu32), 4))
+            } else {
+                sb.append("\\u")
+                sb.append(hexPad(cp, 4))
+            }
+        } else {
+            sb.append(r.toString())
+        }
+    }
+    sb.append("\"")
+    return sb.toString()
+}
+
+func hexPad(v: UInt32, width: Int64): String {
+    var h = v.toString(radix: 16)
+    while (Int64(h.size) < width) {
+        h = "0" + h
+    }
+    return h
+}
+
+/// 确定性伪随机（LCG）：样本可复现，判据不靠运气。模 2^31 的小 LCG（与 text.cj 的差分样本同一形状），
+/// 中间积不超过 2.4e18，Int64 不溢出——仓颉的整数运算是带溢出检查的，不能靠回绕。
+class Lcg {
+    var state: Int64
+    init(seed: Int64) {
+        this.state = seed
+    }
+    func next(): Int64 {
+        this.state = (this.state * 1103515245 + 12345) % 2147483648
+        return this.state
+    }
+    func below(n: Int64): Int64 {
+        return this.next() % n
+    }
+}
+
+/// 一枚样本码点：ASCII 可见字符为主（不含引号与反斜杠，那两种单独出），夹引号 / 反斜杠 / 控制字符 / DEL /
+/// CJK / emoji（增补平面）/ Latin-1 与希腊西里尔 / CJK 标点。只取合法标量值（避开代理区）。
+func sampleRune(g: Lcg): Rune {
+    let kind = g.below(100)
+    if (kind < 45) {
+        var x = 0x21 + g.below(94)   // 0x21..0x7e
+        if (x >= 0x22) { x += 1 }
+        if (x >= 0x5c) { x += 1 }
+        return Rune(UInt32(x))
+    } else if (kind < 60) {
+        return Rune(if (g.below(2) == 0) { 0x22u32 } else { 0x5cu32 })
+    } else if (kind < 72) {
+        return Rune(UInt32(g.below(0x20)))
+    } else if (kind < 76) {
+        return Rune(0x7fu32)
+    } else if (kind < 88) {
+        return Rune(0x4e00u32 + UInt32(g.below(0x51a5)))
+    } else if (kind < 92) {
+        return Rune(0x1f600u32 + UInt32(g.below(0x80)))
+    } else if (kind < 96) {
+        return Rune(0x80u32 + UInt32(g.below(0x500)))
+    }
+    return Rune(0x3000u32 + UInt32(g.below(0x100)))
+}
+
+func sampleString(g: Lcg): String {
+    let len = if (g.below(10) == 0) { 2000 } else { g.below(40) }
+    let sb = StringBuilder()
+    for (_ in 0..len) {
+        sb.append(sampleRune(g).toString())
+    }
+    return sb.toString()
+}
+
+/// 解析结果必须与独立编码器互逆：`parse(encode(s))["k"] == s`，键也一样。3000 个确定性样本 × 两种转义形态
+/// （原样 UTF-8 / 全 \uXXXX），外加手写边界（空串、单引号、单反斜杠、转义引号收尾、多字节收尾、DEL、全部控制字符）。
+@Test
+func testJsonStringParsingInvertsAnIndependentEncoder(): Unit {
+    let samples = ArrayList<String>()
+    samples.add("")
+    samples.add("a")
+    samples.add("\"")
+    samples.add("\\")
+    samples.add("abc\\\"")
+    samples.add("ends with backslash\\")
+    samples.add("中文")
+    samples.add("中a")
+    samples.add("a中")
+    samples.add("\u{1f600}")
+    samples.add("\u{7f}")
+    samples.add("tab\there\nnewline\rend \u{1}ctl \u{0}nul")
+    samples.add("quote\"inside\\and/slash \u{fffd}")
+    var c: UInt32 = 0
+    while (c < 0x20) {
+        samples.add("x${Rune(c).toString()}y")
+        c += 1
+    }
+    let g = Lcg(20270101)
+    for (_ in 0..3000) {
+        samples.add(sampleString(g))
+    }
+    for (s in samples) {
+        for (esc in [false, true]) {
+            let asValue = "{\"k\": " + oracleJsonString(s, esc) + ", \"z\": 1}"
+            match (Json.parse(asValue)) {
+                case Some(o) =>
+                    @Assert(Json.strAt(o, "k", "<missing>") == s)
+                    @Assert(Json.intAt(o, "z", -1) == 1)
+                case None => @Assert(false)
+            }
+            let asKey = "{" + oracleJsonString(s, esc) + ": 7}"
+            match (Json.parse(asKey)) {
+                case Some(o) => @Assert(Json.intAt(o, s, -1) == 7)
+                case None => @Assert(false)
+            }
+        }
+    }
+    // 两条路径各自的坏输入照旧拒绝：裸控制字符、未闭合、坏转义、孤立续字节（UTF-8 非法）
+    @Assert(Json.parse("\"a\nb\"").isNone())
+    @Assert(Json.parse("\"abc").isNone())
+    @Assert(Json.parse("\"\\x41\"").isNone())
+    // 孤立续字节（UTF-8 非法）进不了 Json.parse：它的入口是 Cangjie String，恒为合法 UTF-8。
+    // 只有直接构造解析器才见得到——结论照旧是拒绝：直接路径上是 fromUtf8 抛出，parse 的 try/catch 兜成 None。
+    var rejected = false
+    try {
+        let p = JsonParser([0x22u8, 0x61u8, 0x80u8, 0x22u8], 0)
+        rejected = p.string().isNone()
+    } catch (e: Exception) {
+        rejected = true
+    }
+    @Assert(rejected)
+}
+
+/// 旧实现的重复键检查（线性扫描对照）：只做「查重 + 追加」，给解析器定比例——解析一个同样键数的对象不许比它慢。
+func linearDupScanReference(keys: ArrayList<String>): Int64 {
+    let m = ArrayList<String>()
+    for (k in keys) {
+        var replaced = false
+        for (i in 0..m.size) {
+            if (m[i] == k) {
+                replaced = true
+                break
+            }
+        }
+        if (!replaced) {
+            m.add(k)
+        }
+    }
+    return Int64(m.size)
+}
+
+/// 键多的对象必须是线性时间：6000 个长公共前缀的键（gameflow 的 functionGraph.codeSnippets 6344 个，同一种形状）。
+/// 对照是旧实现的线性扫描；解析器还要顺带读完值、建好树，所以比例放在 1/5 而不是「持平」。
+@Test
+func testJsonManyKeyedObjectParsesFarFasterThanLinearDupScan(): Unit {
+    let keys = ArrayList<String>()
+    let sb = StringBuilder()
+    sb.append("{")
+    for (i in 0..6000) {
+        let k = "f:src/graph/extract.cj:${100 + i % 900}:canopy.ui.symbol.name${i}"
+        keys.add(k)
+        if (i > 0) {
+            sb.append(",")
+        }
+        sb.append(oracleJsonString(k, false))
+        sb.append(":")
+        sb.append(i.toString())
+    }
+    sb.append("}")
+    let text = sb.toString()
+    var refBest = Int64.Max
+    var parseBest = Int64.Max
+    var size = 0
+    for (_ in 0..3) {
+        let r0 = nowMillis()
+        let _ = linearDupScanReference(keys)
+        let r1 = nowMillis() - r0
+        if (r1 < refBest) {
+            refBest = r1
+        }
+        let p0 = nowMillis()
+        match (Json.parse(text)) {
+            case Some(JObj(m)) => size = m.size
+            case _ => size = -1
+        }
+        let p1 = nowMillis() - p0
+        if (p1 < parseBest) {
+            parseBest = p1
+        }
+    }
+    @Assert(size == 6000)
+    @Assert(parseBest * 5 < refBest)
+}
+
+/// n 个长度恰为 len 的 ASCII 字符串组成的 JSON 数组（字母轮换，不含转义）。
+func asciiStringsDoc(n: Int64, len: Int64): String {
+    let sb = StringBuilder()
+    sb.append("[")
+    for (i in 0..n) {
+        if (i > 0) {
+            sb.append(",")
+        }
+        sb.append("\"")
+        for (k in 0..len) {
+            sb.append(Rune(0x61u32 + UInt32((i + k) % 26)).toString())
+        }
+        sb.append("\"")
+    }
+    sb.append("]")
+    return sb.toString()
+}
+
+/// 1MB 的字符串密集文档，解析耗时不得超过「把同样 1MB 文本做一次 toArray + fromUtf8」的 25 倍——后者是读文本的最小代价
+/// （两次拷贝），任何按字节做的多余功都会把这个倍数顶上去：逐字节 `Rune(c).toString()` 追加的旧实现实测约 47 倍，
+/// 现在约 14 倍（测试是 debug 构建，扫描循环本身约 40ms/MB；release 下更小）。
+/// 两者背靠背、各取 5 轮最好成绩，比的是同一台机器同一时刻的两种耗时——负载只抬高绝对值，不改量级关系；
+/// 3.5 倍的间隔不算宽，所以整组量最多重来 4 次、任一次满足即过（假红只来自负载的突发，假绿不可能：旧实现的比例
+/// 在任何负载下都 ≥ 25）。参考只有 1–2ms，给 2ms 当计时分辨率的地板。
+@Test
+func testJsonBulkAsciiParseStaysNearRawTextCost(): Unit {
+    let doc = asciiStringsDoc(500, 2000)
+    @Assert(doc.size > 900000)
+    var ok = false
+    for (_ in 0..4) {
+        var refBest = Int64.Max
+        var parseBest = Int64.Max
+        for (_ in 0..5) {
+            let r0 = nowMillis()
+            let bytes = doc.toArray()
+            let back = String.fromUtf8(bytes)
+            let r1 = nowMillis() - r0
+            @Assert(back.size == doc.size)
+            if (r1 < refBest) {
+                refBest = r1
+            }
+            let p0 = nowMillis()
+            @Assert(Json.parse(doc).isSome())
+            let p1 = nowMillis() - p0
+            if (p1 < parseBest) {
+                parseBest = p1
+            }
+        }
+        if (parseBest < 25 * (refBest + 2)) {
+            ok = true
+            break
+        }
+    }
+    @Assert(ok)
 }

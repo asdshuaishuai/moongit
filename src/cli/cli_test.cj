@@ -3503,6 +3503,14 @@ func testArchRenderKeepsSnapshotUntilUserRefreshes(): Unit {
         let o4 = renderArchCore(p, false, "")
         @Assert(Json.boolAt(o4, "stale", true) == false)
         @Assert(Json.boolAt(o4, "reused", false) == true)
+        // 复用时 --out 导出的就是那份旧产物的原文：判定与回执用的是同一份读入（旧产物只读一次，I.17），
+        // 不是再读一遍磁盘——两份读入之间谁改了文件，回执也不该跟着变
+        let html4 = readFileTextOr(store + "/render/arch.html", "")
+        ensureDir(base + "-export")
+        let outPath = base + "-export/arch.html"
+        let o5 = renderArchCore(p, false, outPath)
+        @Assert(Json.boolAt(o5, "reused", false) == true)
+        @Assert(readFileTextOr(outPath, "") == html4)
     } finally {
         exitTestHome()
         removePathIfExists(base + "/repo")
