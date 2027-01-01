@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 827 项测试（graph 82 / kernel 278 / flow 103 / util 112 / cli 135 / dendro 117）
-                    # Linux 上恰好 1 条环境性红（826/827），见不变量 148
+cjpm test           # 837 项测试（graph 82 / kernel 286 / flow 103 / util 112 / cli 137 / dendro 117）
+                    # Linux 上恰好 1 条环境性红（836/837），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3171,7 +3171,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 1 条环境性红用例**（夹具依赖 macOS 的 `chflags`，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 826/827。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 836/837。明细与处置见不变量 148。
   （2027-01-01 另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
 - **卷可达性预检在高负载下**：一次 `stat` 超时不再当结论（首探超时后放宽预算重试一次，不变量 169），
   以前「两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 假红」的成因已去掉。
@@ -3438,7 +3438,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **826/827、红的恰好是上面最后 1 条**（2027-01-01 实测；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **836/837、红的恰好是上面最后 1 条**（2027-01-01 实测；
    此前 813/814、797/800——数字随用例数变，红的始终只有这 1 条）——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
@@ -4045,3 +4045,41 @@ AGENTS.md「安全与并发基线」同句。
 
 ⇒ 推广：**「探测 / 预检类」调用的超时是三态里的第三态**（可达 / 不可达 / 没答上来），和 git 操作的
 「超时 = 结果未知」（不变量 166 第 6 条）是同一条判据：没答上来不许记成「没有」。
+
+### 不变量 170 · 速度追踪：分桶是纯函数、「今天」由调用方给；本周期恒标 partial、未知恒为 -1
+
+ROADMAP 1.2。`cambium velocity [项目…] [--weeks N] [--json]` / MCP `get_velocity` / `tools --json` 三处同步
+（不变量 142），唯一构造点 `kernel/velocity.cj` 的 `velocityPayload` → `velocityJson`。
+
+- **口径**（都写进 README「客户端契约」）：全部 ref 上的提交（`--all`：活都在 dev 上干、面板停在 main 的项目不能显示成
+  「几周没动」）；按**作者本地日历日**分桶（`%aI` 的日期部分，与 `commitActivity` 同口径）；合并提交照算（与
+  `commitCount`、`commitActivity` 三处同一个数）。
+- **ISO 周**：周一为一周之首，周年按「含 1 月 4 日的那一周」（2027-01-01 属于 2026-W53）。
+  周数的锚点是**第 1 周的周四**，不是 1 月 4 日本身——后者不一定是周四（2026-01-04 是周日），拿它当锚点会把
+  2026 年最后一周算成 W52。判据先红过一次才抓到，`testIsoWeekKeyBoundaries` 钉住五个跨年样本。
+- **`partial` 恒发**：本周 / 本月 / 今天还没过完，和完整周期不可比。速率（`perWeek` / `perMonth`）只用完整周期算。
+- **未知 = -1**：读不出仓库时所有数值 -1、数组空、`trend` "unknown"、`ok=false`、`error` 带原因；键集与健康态逐键相同
+  （`testVelocityJsonKeySetIsConstantAcrossReadability`）。窗口外的提交（时钟超前的、早于窗口的、坏行）计入
+  `outsideWindow` 披露，不悄悄丢。超出扫描上限的 `truncated=true` + `scanLimit`。
+- **趋势**：环比 ±10% 以内 `flat`；一边为 0 另一边不为 0 是确定的 `up` / `down`；都为 0 是 `flat`。
+- 判据：`velocityReport` 注入固定「今天」（2026-12-31，周四 / W53 / 月末）钉周 / 月 / 日三窗口的每个边界
+  （`testVelocityReportBucketsOnFixedBoundaries`）、跨年（`testVelocityReportAcrossYearBoundaryKeepsIsoWeeks`）、
+  自定义周窗口（`testVelocityReportHonoursWeekWindow`）、趋势规则、真实仓库上的截断披露与非 git 项目、
+  文本视图只用 ASCII（`testVelocityTextUsesAsciiBarsAndMarksPartialWeek`）；
+  CLI：`--weeks` 越界 / 非整数是用法错误、不传项目 = 整个项目群、有读不出的项目退出码 1
+  （`testVelocityCliResolvesProjectAndWeeksFlag`）；MCP：与 CLI 同构造点（键集逐键相同）、严格整数取参、未知项目 isError、
+  只读注解 + outputSchema（`testMcpGetVelocityMirrorsCliAndValidatesArgs`）。
+  负控：ISO 周锚点改回 01-04 → 周键判据红；周窗口差一周 / 近 7 天不含今天 → 分桶判据红；未知回落成 0 → 键集判据红；
+  忘登记 `--weeks` 进 `VALUE_FLAGS` → CLI 判据红（它的值被当成项目名）；去掉只读注解 → MCP 判据红。
+- **判据的判据**：上面那条 CLI 负控第一轮**没红**——摘掉 `VALUE_FLAGS` 里的 `--weeks` 后，值 `4` 确实成了
+  位置参数，但 `findProjectIn` 最后一级是子串匹配（项目名或路径**包含**该串即命中），夹具路径里的时间戳恰好含 `4`，
+  于是解析到了那个项目、命令照样成功。判据改用不可能出现在路径里的两位数（`opaqueWeeksValue`）才红。
+  ⇒ 顺带记下一个**既有隐患**（本轮没改）：漏登记的带值 flag + 子串兜底 = 写命令可能落到不相干的项目
+  （`update <项目> --flag <值>` 里 flag 没登记，`<值>` 就会被当项目名去子串匹配）。眼下靠「新增带值 flag
+  必须登记 `VALUE_FLAGS`」守着；要不要收紧子串匹配（只对长度 ≥ 3 的引用启用、或要求唯一命中）记在 ROADMAP。
+- 不做：不写进度库、不建快照历史（1.1 进度差分要的是另一个东西——那是「两次快照之间差了什么」，
+  这里是「提交在日历上怎么分布」）。客户端的「仪表盘速度曲线图」按 `weeks[]` / `perDay[]` 画即可，
+  引擎侧已就绪，客户端接入另起一轮。
+
+⇒ 推广：**时间序列类的出口，先定三件事再写代码——按谁的日历分桶、没过完的周期怎么标、读不出来发什么。**
+三件都没定就会发出「本周 0 次」这种把 partial 当完整、把未知当零的数字。

@@ -52,7 +52,7 @@ func mcpToolDeprecated(name: String, desc: String, schema: JsonValue, replacedBy
 /// 只读的 index 查询工具（不改任何文件；索引过期时的自愈重建只写项目库目录，不碰工作区）。
 /// 顶层 let 必须先定义后使用（仓颉按文件顺序解析）——放在 mcpToolList 之前。
 public let MCP_READONLY_TOOLS: Array<String> = ["index_query", "index_search", "index_grep", "index_refs",
-    "index_impact", "index_outline"]
+    "index_impact", "index_outline", "get_velocity"]
 
 /// index_search 的 kind 取值（= symKindId 的 7 个契约值）。
 public let INDEX_KINDS: Array<String> = ["func", "class", "struct", "interface", "enum", "extension", "typealias"]
@@ -61,7 +61,7 @@ public let INDEX_KINDS: Array<String> = ["func", "class", "struct", "interface",
 /// 具体字段由各工具的 JSON 契约定义（MCP 允许 additionalProperties）。
 public let MCP_STRUCTURED_TOOLS: Array<String> = ["index_gen", "index_update", "index_overview",
     "index_query", "index_search", "index_grep", "index_refs", "index_impact", "index_outline",
-    "dendro_query", "confidence_query"]
+    "dendro_query", "confidence_query", "get_velocity"]
 
 /// MCP 工具全集（与 `cambium tools --json` 同源能力，进程内直连）
 public func mcpToolList(): JsonValue {
@@ -71,6 +71,7 @@ public func mcpToolList(): JsonValue {
     arr.add(mcpTool("get_project_context", "单项目深度上下文（分支进度/脉搏/日志/里程碑）", mcpSchemaObject([("name", "string", "项目名或 ID"), ("budget", "integer", "字符预算")], ["name"])))
     arr.add(mcpTool("get_project_status", "单项目完整状态 JSON（分支/提交构成/合入建议）", mcpSchemaObject([("name", "string", "项目名或 ID")], ["name"])))
     arr.add(mcpTool("get_dashboard", "跨项目聚合仪表盘（活跃度/里程碑/语言分布）", mcpSchemaObject([], [])))
+    arr.add(mcpTool("get_velocity", "提交速度追踪（只读）：按 ISO 周 / 自然月的提交数、近 28 天逐日序列、7 天与 28 天环比与趋势、完整周期的每周 / 每月均值。口径：全部 ref、按作者本地日、合并提交照算；本周期标 partial=true（别拿它和完整周期比）；读不出仓库时 ok=false、数值为 -1", mcpSchemaObject([("name", "string", "项目名或 ID"), ("weeks", "integer", "周窗口长度，默认 12（2..52）")], ["name"])))
     arr.add(mcpTool("get_project_docs", "读取项目 README/AGENTS/CLAUDE 原文", mcpSchemaObject([("name", "string", "项目名或 ID")], ["name"])))
     arr.add(mcpTool("get_journal", "读取项目进度日志", mcpSchemaObject([("name", "string", "项目名或 ID"), ("limit", "integer", "条数，默认 8")], ["name"])))
     // ⚠️⚠️ #198：name 从「缺省=全部项目」改成**必填**。

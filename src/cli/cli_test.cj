@@ -4570,7 +4570,7 @@ func testMcpIndexToolsAreStructuredAndSyncedWithManifest(): Unit {
         let probe = sourceProbeNow(p.path)
         // ── 工具清单 ──
         let tools = Json.arrAt(mcpToolList(), "tools")
-        @Assert(Int64(tools.size) == 42)     // 38 + 4（置信度工具正名 dendro_* 后，旧名四个保留为别名）
+        @Assert(Int64(tools.size) == 43)     // 38 + 4（置信度工具正名 dendro_* 后，旧名四个保留为别名）+ get_velocity
         let names = HashSet<String>()
         var deprecated: Int64 = 0
         var readonly: Int64 = 0
@@ -4586,7 +4586,7 @@ func testMcpIndexToolsAreStructuredAndSyncedWithManifest(): Unit {
             }
         }
         @Assert(deprecated == 10)            // 六个 codegraph_* 别名 + 置信度工具的四个旧名（confidence_* / codegraph_patch_*）
-        @Assert(readonly == 6)               // index_query + 五个新工具
+        @Assert(readonly == 7)               // index_query + 五个新工具 + get_velocity
         for (n in added) { @Assert(names.contains(n)) }
         // ── `cambium tools --json` 同步 ──
         let manifest = Json.arrAt(agentToolsManifest(), "tools")
@@ -5266,4 +5266,142 @@ func __lintDendroDelegateMustNotDropSidecarOutput(): Unit {
     @Assert(!resBody.contains("PATH"))
     @Assert(!resBody.contains("execCapture"))
     @Assert(!resBody.contains("which"))
+}
+
+/// 造一个带 3 个提交的已注册 git 项目（velocity 用例的夹具）。
+func velocityFixtureProject(base: String, name: String): ProjectEntry {
+    let repo = base + "/repo"
+    ensureDir(repo)
+    gitRun(repo, ["init", "-b", "main"], false)
+    for (i in 0..3) {
+        writeFileAtomic(repo + "/f${i}.txt", "x\n")
+        gitRun(repo, ["add", "."], false)
+        gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat: ${i}"], false)
+    }
+    let (p, ok) = addProject(repo, name, ArrayList<String>(), "")
+    @Assert(ok)
+    return p
+}
+
+/// 挑一个不会被子串匹配命中的 --weeks 值：`findProjectIn` 最后一级是「项目名或路径包含该串就算命中」，
+/// 夹具路径里带着时间戳——用 `4` 当值，漏登记 VALUE_FLAGS 时 `4` 会被解析到某个路径里恰好含 4 的项目，
+/// 命令照样成功，负控就红不了（实测）。两位数 10..52 里总有一个不在那串数字里。
+func opaqueWeeksValue(base: String): Int64 {
+    let lower = base.toAsciiLower()
+    for (w in 10..53) {
+        if (!lower.contains("${w}")) {
+            return w
+        }
+    }
+    return 52
+}
+
+@Test
+func testVelocityCliResolvesProjectAndWeeksFlag(): Unit {
+    // --weeks 是带值 flag：不登记进 VALUE_FLAGS 时它的值会被当成项目名 ⇒「未找到项目：<值>」。
+    // 这条用例不抓 stdout（进程内没有捕获），钉的是「没抛、退出码对」与用法错误的边界。
+    let base = "/tmp/deepgit-velcli-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    try {
+        _ = velocityFixtureProject(base, "velcli")
+        let ctx = CliContext(ArrayList<String>())
+        ctx.quiet = true
+        let w = opaqueWeeksValue(base)
+        @Assert(w >= 10 && w <= 52)
+        @Assert(cmdVelocity(ArrayList<String>(["velcli", "--weeks", "${w}"]), ctx) == 0)
+        for (bad in ["0", "1", "53", "abc"]) {
+            var code = 0
+            try {
+                _ = cmdVelocity(ArrayList<String>(["velcli", "--weeks", bad]), ctx)
+            } catch (e: DgError) {
+                code = e.exitCode
+            }
+            @Assert(code != 0)     // 越界 / 非整数都是用法错误，不许悄悄夹成 12
+        }
+        // 不传项目 = 整个项目群（读路径）
+        @Assert(cmdVelocity(ArrayList<String>(), ctx) == 0)
+        // 读不出的项目（注册的是普通目录）：退出码 1，其余项目照常
+        let plain = base + "/plain"
+        ensureDir(plain)
+        let (_, addedPlain) = addProject(plain, "velplain", ArrayList<String>(), "")
+        @Assert(addedPlain)
+        let jsonCtx = CliContext(ArrayList<String>())
+        jsonCtx.json = true
+        jsonCtx.quiet = true
+        @Assert(cmdVelocity(ArrayList<String>(["velplain"]), jsonCtx) == 1)
+        @Assert(cmdVelocity(ArrayList<String>(["velplain", "velcli"]), jsonCtx) == 1)   // 有一个读不出就是 1
+    } finally {
+        exitTestHome()
+        removePathIfExists(testHome)
+        removePathIfExists(base)
+    }
+}
+
+@Test
+func testMcpGetVelocityMirrorsCliAndValidatesArgs(): Unit {
+    let base = "/tmp/deepgit-velmcp-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    func callWith(args: JsonValue): JsonValue {
+        return mcpCallTool("get_velocity", args)
+    }
+    try {
+        let p = velocityFixtureProject(base, "velmcp")
+        let a = Json.obj()
+        Json.set(a, "name", Json.of("velmcp"))
+        let r = callWith(a)
+        @Assert(!mcpIsError(r))
+        let sc = Json.getOr(r, "structuredContent")
+        @Assert(Json.boolAt(sc, "ok", false))
+        @Assert(Json.intAt(sc, "scanned", 0) == 3)
+        @Assert(Json.intAt(sc, "windowWeeks", 0) == VELOCITY_WEEKS)
+        // 与 CLI 同一个构造点：键集逐键相同、数值逐键相等（提交是刚打的，两次调用结果一致）
+        let cli = velocityPayload(p, "", VELOCITY_WEEKS, VELOCITY_SCAN_LIMIT)
+        let scKeys = ArrayList<String>()
+        for ((k, _) in Json.asObj(sc).getOrThrow()) { scKeys.add(k) }
+        let cliKeys = ArrayList<String>()
+        for ((k, _) in Json.asObj(cli).getOrThrow()) { cliKeys.add(k) }
+        @Assert(scKeys.size == cliKeys.size)
+        for (k in scKeys) { @Assert(cliKeys.contains(k)) }
+        @Assert(Json.intAt(sc, "commits28d", 0) == Json.intAt(cli, "commits28d", -1))
+        // weeks 窗口参数生效
+        let w = Json.obj()
+        Json.set(w, "name", Json.of("velmcp"))
+        Json.set(w, "weeks", Json.of(6))
+        @Assert(Json.intAt(Json.getOr(callWith(w), "structuredContent"), "windowWeeks", 0) == 6)
+        @Assert(Json.arrAt(Json.getOr(callWith(w), "structuredContent"), "weeks").size == 6)
+        // 严格的整数取参：1.5 / "abc" / 越界 → isError，不许悄悄夹
+        let f = Json.obj()
+        Json.set(f, "name", Json.of("velmcp"))
+        Json.set(f, "weeks", Json.of(1.5))
+        @Assert(mcpIsError(callWith(f)))
+        let s = Json.obj()
+        Json.set(s, "name", Json.of("velmcp"))
+        Json.set(s, "weeks", Json.of("abc"))
+        @Assert(mcpIsError(callWith(s)))
+        let o = Json.obj()
+        Json.set(o, "name", Json.of("velmcp"))
+        Json.set(o, "weeks", Json.of(53))
+        @Assert(mcpIsError(callWith(o)))
+        let none = Json.obj()
+        Json.set(none, "name", Json.of("no-such-project"))
+        @Assert(mcpIsError(callWith(none)))
+        // 清单：只读注解 + outputSchema
+        var saw = false
+        for (t in Json.arrAt(mcpToolList(), "tools")) {
+            if (Json.strAt(t, "name", "") == "get_velocity") {
+                saw = true
+                @Assert(Json.boolAt(Json.getOr(t, "annotations"), "readOnlyHint", false))
+                @Assert(Json.has(t, "outputSchema"))
+            }
+        }
+        @Assert(saw)
+    } finally {
+        exitTestHome()
+        removePathIfExists(testHome)
+        removePathIfExists(base)
+    }
 }

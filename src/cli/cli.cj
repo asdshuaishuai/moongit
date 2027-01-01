@@ -202,6 +202,7 @@ public func main2(argv: ArrayList<String>): Int64 {
         case "milestone" => return cmdMilestone(rest, ctx)
         case "git" => return cmdGit(rest, ctx)
         case "dashboard" => return cmdDashboard(rest, ctx)
+        case "velocity" => return cmdVelocity(rest, ctx)
         case "mcp" => return mcpRun()
         case "context" => return cmdContext(rest, ctx)
         case "docs" => return cmdDocs(rest, ctx)
@@ -240,6 +241,8 @@ let VALUE_FLAGS: Array<String> = [
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）：--depth / --limit / --file / --kind 复用上面的
     "--lang", "--context", "--glob",
+    // velocity：周窗口长度（带值 flag 不登记的话，它的值会被当成项目名）
+    "--weeks",
     // skill graph：目标与可选置信度评估包
     "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（捆绑的 OpenCodeReview 委托模式）：这些参数原样转发给 sidecar，
@@ -278,7 +281,7 @@ let KNOWN_FLAGS: Array<String> = [
     "--violations", "--db",
     "--symbol", "--kind", "--weight", "--top",
     // index search / grep / impact（成员级索引）
-    "--lang", "--context", "--glob", "--ignore-case", "-i",
+    "--lang", "--context", "--glob", "--ignore-case", "-i", "--weeks",
     "--target", "--confidence-evaluation", "--agent-plan",
     // dendro delegate（OCR 委托模式）：带值参数见 VALUE_FLAGS；这里补齐短别名与助记
     "--from", "--to", "--commit", "-c", "--repo", "--rule", "--exclude",
@@ -433,6 +436,39 @@ func gitLogPayload(p: ProjectEntry, limit: Int64): JsonValue {
     Json.set(o, "commits", JArr(commitArr))
     Json.set(o, "truncated", Json.of(truncated))
     return o
+}
+
+/// `cambium velocity [项目…] [--weeks N] [--json]`：按周 / 月的提交速率与趋势（只读）。
+/// JSON 与 MCP `get_velocity` 同出 `velocityPayload`（kernel/velocity.cj 是唯一构造点）。
+/// 不传项目 = 整个项目群（与 dashboard 同口径；读路径里「零个项目」是合法答案）。
+func cmdVelocity(rest: ArrayList<String>, ctx: CliContext): Int64 {
+    var weeks = VELOCITY_WEEKS
+    match (flagValue(rest, "--weeks")) {
+        case Some(v) =>
+            weeks = parseIntStrict(v, "--weeks")
+            if (weeks < 2 || weeks > 52) {
+                throw DgError.usage(T("--weeks expects an integer in 2..52: ${v}", "--weeks 需要 2..52 的整数：${v}"))
+            }
+        case None => ()
+    }
+    let targets = resolveTargets(rest, true)
+    let results = ArrayList<JsonValue>()
+    var failed = false
+    for (p in targets) {
+        let o = velocityPayload(p, "", weeks, VELOCITY_SCAN_LIMIT)
+        if (!Json.boolAt(o, "ok", false)) {
+            failed = true
+        }
+        if (ctx.json) {
+            results.add(o)
+        } else {
+            printOut(velocityText(o))
+        }
+    }
+    if (ctx.json) {
+        printMultiProjectJson(results)
+    }
+    return if (failed) { 1 } else { 0 }
 }
 
 func cmdGitLog(rest: ArrayList<String>, ctx: CliContext): Int64 {
@@ -4840,6 +4876,7 @@ func printHelp(): Unit {
         printOut("  hook <install|uninstall|status> [project]  Manage the post-commit hook")
         printOut("  milestone <add|list|done|drop|remove|reopen> ...  Milestone management")
         printOut("  dashboard                Cross-project aggregate dashboard (activity/milestones/languages)")
+        printOut("  velocity [项目…] [--weeks N]      Commit velocity: per ISO week / month, 7d & 28d trend (read-only)")
         printOut("  context [project] [--budget N]  Emit the agent context pack (markdown; budget = char budget)")
         printOut("  docs [project]           Print project README/AGENTS/CLAUDE verbatim (--json)")
         printOut("  tools                    Print the agent tool manifest (JSON)")
@@ -4898,6 +4935,7 @@ func printHelp(): Unit {
         printOut("  cambium hook install                # install the post-commit hook")
         printOut("  cambium milestone add myapp v1.0 --tag v1.0.0 --date 2026-12-01")
         printOut("  cambium dashboard                   # group-wide overview")
+        printOut("  cambium velocity --weeks 8          # commit velocity, one ASCII bar per week")
         printOut("  cambium report --out ~/Desktop/progress.md  # export a report")
         return
     }
@@ -4920,6 +4958,7 @@ func printHelp(): Unit {
     printOut("  hook <install|uninstall|status> [项目]  管理 post-commit 钩子")
     printOut("  milestone <add|list|done|drop|remove|reopen> …  里程碑管理")
     printOut("  dashboard                跨项目聚合仪表盘（活跃度/里程碑/语言分布）")
+    printOut("  velocity [项目…] [--weeks N]       提交速度：按 ISO 周 / 自然月、近 7 / 28 天环比（只读）")
     printOut("  context [项目] [--budget N]  输出 agent 上下文包（markdown，budget=字符预算）")
     printOut("  docs [项目]                输出项目 README/AGENTS/CLAUDE 原文（--json）")
     printOut("  tools                    输出 agent 工具清单（JSON）")
@@ -4969,6 +5008,7 @@ func printHelp(): Unit {
     printOut("  cambium hook install                # 装 post-commit 钩子")
     printOut("  cambium milestone add myapp v1.0 --tag v1.0.0 --date 2026-12-01")
     printOut("  cambium dashboard                   # 项目群全景")
+    printOut("  cambium velocity --weeks 8          # 提交速度，每周一行 ASCII 条")
     printOut("  cambium report --out ~/Desktop/progress.md  # 导出报告")
 }
 

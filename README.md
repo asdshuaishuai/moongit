@@ -262,9 +262,9 @@ cambium mcp                      # stdio JSON-RPC（2024-11-05）
 {"mcpServers": {"cambium": {"command": "/path/to/cambium", "args": ["mcp"]}}}
 ```
 
-提供 **42 个工具**（32 个现行 + 10 个旧名别名；别名在 `tools/list` 里带 `deprecated: true` 与 `replacedBy`）：
+提供 **43 个工具**（33 个现行 + 10 个旧名别名；别名在 `tools/list` 里带 `deprecated: true` 与 `replacedBy`）：
 - 项目管理：`list_projects`、`add_project`
-- 上下文与状态：`get_group_context`、`get_project_context`、`get_project_status`、`get_dashboard`、`get_project_docs`、`get_journal`
+- 上下文与状态：`get_group_context`、`get_project_context`、`get_project_status`、`get_dashboard`、`get_velocity`、`get_project_docs`、`get_journal`
 - 更新与追踪：`run_shallow_update`、`run_deep_update`、`run_track`
 - git 与里程碑：`git_op`、`list_milestones`、`milestone_add`、`milestone_action`
 - 代码索引（agent 定位代码）：`index_gen`、`index_update`、`index_overview`、`index_search`、`index_query`、`index_outline`、`index_refs`、`index_impact`、`index_grep`
@@ -277,8 +277,8 @@ cambium mcp                      # stdio JSON-RPC（2024-11-05）
 `index_*` 工具同时返回 `content[0].text`（人读摘要）与 `structuredContent`（与 CLI `--json` 同形的对象）；
 只读工具带 `annotations.readOnlyHint`，结构化工具带 `outputSchema`。另有 resources（deepgit://project/{id}）与 prompts（project_brief）。
 > MCP 工具表是唯一注册表；CLI 的 `cambium tools --json` 从它投影，并额外保留 4 个历史 CLI 兼容名
-> （`get_milestones` / `git_commit` / `git_pull_push` / `milestone_done`），因此 manifest 为 46 项。
-> `cambium agent capabilities --json` 只返回 32 个现行工具，并把 10 个别名单独放进 `deprecatedAliases`；
+> （`get_milestones` / `git_commit` / `git_pull_push` / `milestone_done`），因此 manifest 为 47 项。
+> `cambium agent capabilities --json` 只返回 33 个现行工具，并把 10 个别名单独放进 `deprecatedAliases`；
 > 别名仍可调用，但默认发现不再推荐。
 
 ### 3. Skill（教学包，让编码类 agent 学会用引擎）
@@ -458,6 +458,8 @@ cambium git <pull|push|commit|stash|unstash|fetch> [项目]
 cambium milestone <add|list|done|drop|remove|reopen> [项目] [名称]
                                   里程碑：--tag T（tag 存在即自动达成）--date --desc
 cambium dashboard                 跨项目聚合：活跃度 / 里程碑 / 语言分布 / 待合入
+cambium velocity [项目…] [--weeks N] [--json]
+                                  提交速度（只读）：按 ISO 周 / 自然月、近 28 天逐日、7 / 28 天环比；不传项目 = 整个项目群
 cambium report [项目] [--out F]   导出自包含 Markdown 进度报告
 cambium hook <install|uninstall|status> [项目]   post-commit + post-merge 钩子
 cambium verify [项目]             校验文档完整性（用户内容是否被改动）
@@ -491,6 +493,14 @@ cambium version                   引擎版本号
 
 `--json` CLI 与 MCP 工具输出共用同一套结构，**键名即契约**。
 其中 `status --json` 恒为 `{projects, summary, language}` envelope——单项目与多项目同形状。
+
+**提交速度**走 `cambium velocity [项目…] --json`（与 MCP `get_velocity` 同一个构造点）：不传项目 = 整个项目群，
+每个项目一个对象、键集恒定——`weeks[]`（ISO 周，`key/start/end/commits/partial`）、`months[]`（`key/commits/partial`）、
+`perDay[]`（近 28 天，`date/commits/partial`）、`commits7d/prev7d/change7d/trend7d`、`commits28d/prev28d/change28d/trend28d`、
+`perWeek/perMonth`（只用完整周期算）、`activeDays28d`、`windowWeeks/windowMonths/windowDays`、`scope`、
+`scanned/scanLimit/truncated/outsideWindow`、`error`。**`partial=true` 的桶是还没过完的本周期**，别拿它和完整周期比
+（画曲线时要标注或截掉）；**-1 是「读不出来」不是 0**（`ok=false` 时所有数值都是 -1、数组为空、`trend` 为 `unknown`）。
+口径：全部 ref 上的提交、按作者本地日历日、合并提交照算（`AGENTS.md` 不变量 170）。
 
 图谱两页走 `render index --confidence` / `render arch`：文本回执给人看（末行 + 产物路径），
 `--json` 回执给调用方判状态（`reused` / `updateCount` / `confidence` 四态 / 恒发的 `staleConfidence`）。
@@ -585,7 +595,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 ## 构建细节与已知边界
 
 见 [AGENTS.md](AGENTS.md)（仓颉编码约定、macOS SDK 兼容；测试基线以 `cjpm test` 实跑为准，
-当前 827 项——Linux 上有 1 条环境性红用例，见下）。
+当前 837 项——Linux 上有 1 条环境性红用例，见下）。
 
 - SHA-256 自研（通过官方测试向量），不用于密码学安全场景。
 - AI 摘要质量取决于提交信息质量。
@@ -594,7 +604,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
   客户端那句笼统的超时）；超时 = 结果未知，回执会明示、不要盲目重试；文件名含英文逗号的文件
   无法经 CLI `--paths a,b` 单独勾选（会明确报错而不是静默漏掉），全量提交不受影响；
   没配 git 身份时仍用占位身份 `deepgit <deepgit@local>` 提交，但回执会披露。
-- **测试基线**：`cjpm test --parallel 1` 共 827 项（graph 82 / kernel 278 / flow 103 / util 112 / cli 135 / dendro 117）。
+- **测试基线**：`cjpm test --parallel 1` 共 837 项（graph 82 / kernel 286 / flow 103 / util 112 / cli 137 / dendro 117）。
   Linux 上 `/bin/sh` 是 dash 时两条「超时必须真杀进程」的用例需要 bash（`exec -a` 是 bash 扩展），
   夹具已改为自动挑 `/bin/bash`（Linux 环境性红由 3 条降到 1 条，剩 `chflags` 那条）；`scripts/ci-check.sh` 两种工具链布局（macOS `current/envsetup.sh`、
   Linux `current/cangjie/envsetup.sh`）都认。
@@ -651,7 +661,7 @@ third_party/  open-code-review submodule（固定 commit，Apache-2.0；只用�
 - **Linux 上有 1 条环境性红用例**（改动前就红，与功能无关，不要为了变绿去改断言）：
   `testDocWriteFailureStillPersistsProgressToStore`——没有 `chflags uchg`，「把文件锁成只读再写」这个
   前提造不出来（文档照常写成，拿不到 `DOC_WRITE_FAILED`）。另两条（`/bin/sh` 是 dash 不认 `exec -a`）
-  2026-12-30 已改夹具修掉。2027-01-01 在 Linux 上实跑 826/827；macOS 上未实跑。
+  2026-12-30 已改夹具修掉。2027-01-01 在 Linux 上实跑 836/837；macOS 上未实跑。
 - **`graph arch` 系列的内存**：`--format json | html | scene` 会把整个图谱**加上每个模块的
   文件级下钻**都序列化出来，内存需求随仓库规模上涨。**仓颉运行时的默认堆上限偏小**，
   大仓库会 `OutOfMemoryError` —— 这不是算法问题：用 `cjHeapSize` 提高堆即可

@@ -338,6 +338,22 @@ public func mcpCallTool(name: String, args: JsonValue): JsonValue {
                 // 由 Canopy/macos/scripts/contract-check.sh 的第 10 组断言钉住，
                 // 改形状会立刻红。
                 return mcpText(Json.pretty(st), false)
+            case "get_velocity" =>
+                // 与 CLI `velocity --json` 同出 velocityPayload；只读（不写任何文件）
+                let p = mcpRequireProject(getStr("name"))
+                var weeks = VELOCITY_WEEKS
+                if (Json.has(args, "weeks")) {
+                    match (strictIntArg("weeks")) {
+                        case Some(n) =>
+                            if (n < 2 || n > 52) {
+                                return mcpErr("weeks 需要是 2..52 的整数，收到：${n}")
+                            }
+                            weeks = n
+                        case None => return mcpErr("weeks 需要整数")
+                    }
+                }
+                let v = velocityPayload(p, "", weeks, VELOCITY_SCAN_LIMIT)
+                return mcpStructured(velocityText(v), v)
             case "get_dashboard" =>
                 let dash = buildDashboard(reg.projects, config)
                 // projects.total 是采集成功数，listed/failed 才是总量与失败量。
