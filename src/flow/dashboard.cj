@@ -728,7 +728,7 @@ func testMilestoneCorruptionIsDisclosedNotReportedAsZero(): Unit {
         gitRun(repo, ["add", "."], false)
         gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat: x"], false)
         let (p, _) = addProject(repo, "mscorr", ArrayList<String>(), "")
-        let (_, _) = addMilestone(p.id, "v1.0", "手写的里程碑", "2027-01-01", "")
+        let (_, _) = addMilestone(p.id, "v1.0", "手写的里程碑", dateFromToday(30), "")
 
         // 前提：健康时确实读得到、且 JSON 里 degraded=false
         let healthy = buildMilestoneOverview(ArrayList<ProjectEntry>([p]), Config.defaults())
@@ -847,8 +847,8 @@ func testMilestoneOverviewExcludesDisabledProjectsAndAccountsForThem(): Unit {
     let both = ArrayList<ProjectEntry>([on, off])
 
     // 前提先自证：两条里程碑确实写进去了，且一条属停用项目
-    let (m1, ok1) = addMilestone("p_on", "启用项目的里程碑", "", "2027-01-01", "")
-    let (m2, ok2) = addMilestone("p_off", "已停用项目的里程碑", "", "2027-06-01", "")
+    let (m1, ok1) = addMilestone("p_on", "启用项目的里程碑", "", dateFromToday(30), "")
+    let (m2, ok2) = addMilestone("p_off", "已停用项目的里程碑", "", dateFromToday(180), "")
     @Assert(ok1 && ok2)
     @Assert(loadMilestones().size == 2)
 
@@ -966,9 +966,9 @@ func testMilestoneOverviewReportsOrphanedEntries(): Unit {
     gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], false)
 
     let live = ProjectEntry("p_live", "live", repo, "git", "", nowIso(), ArrayList<String>(), false)
-    let (m1, ok1) = addMilestone("p_live", "活着的里程碑", "", "2027-01-01", "")
+    let (m1, ok1) = addMilestone("p_live", "活着的里程碑", "", dateFromToday(30), "")
     // projectId 指向一个不存在的项目
-    let (m2, ok2) = addMilestone("p_gone", "孤儿里程碑", "", "2027-02-01", "")
+    let (m2, ok2) = addMilestone("p_gone", "孤儿里程碑", "", dateFromToday(60), "")
     @Assert(ok1 && ok2)
 
     let ov = buildMilestoneOverview(ArrayList<ProjectEntry>([live]), Config.defaults())

@@ -1287,7 +1287,7 @@ func testOrphanedMilestonesAreNeverReportedAsNoMilestones(): Unit {
         gitRun(repo, ["add", "."], false)
         gitRun(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "feat: x"], false)
         let (p, _) = addProject(repo, "orph", ArrayList<String>(), "")
-        let (_, _) = addMilestone(p.id, "v1.0 重要里程碑", "", "2027-01-01", "")
+        let (_, _) = addMilestone(p.id, "v1.0 重要里程碑", "", dateFromToday(30), "")
 
         // 前提：注册时列得出来
         var listedBefore: Int64 = 0

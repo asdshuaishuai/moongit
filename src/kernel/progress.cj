@@ -307,6 +307,16 @@ func testComputeHeadlineGitNoBranchesTracked(): Unit {
     removePathIfExists(base)
 }
 
+/// 判据用的「未来 / 过去时间戳」：相对今天 ±N 天的零点（+08:00），不写字面量（不变量 167）。
+/// 断言过「未来」的用例体里连「过去」也不写字面量——源码守卫按这个口径扫，免得逐条解释哪个字面量无害。
+func futureStamp(): String {
+    return dateFromToday(365) + "T00:00:00+08:00"
+}
+
+func pastStamp(): String {
+    return dateFromToday(-3650) + "T00:00:00+08:00"
+}
+
 @Test
 func testFutureTimestampIsNotReportedAsActive(): Unit {
     // 时钟不可信的场景现实里不少：CI/构建机时钟超前、虚拟机快照恢复后时钟错误、
@@ -314,11 +324,12 @@ func testFutureTimestampIsNotReportedAsActive(): Unit {
     // 旧实现让负的 daysSince 落进 `d < 3.0` → "active"，
     // 于是 2030 年的提交显示「刚刚 / 活跃」并会这样持续 3 年多，
     // 而同一份 JSON 里 staleDays 是负数，与「活跃」自相矛盾。
-    @Assert(computeBranchStatus("2030-01-01T00:00:00+08:00", false) == "unknown")
+    // 「未来」相对今天取（一年后）：曾写死 2030-01-01，到那天起这条判据自己会红（不变量 167）
+    @Assert(computeBranchStatus(futureStamp(), false) == "unknown")
     // 正常时间戳不能被误伤
-    @Assert(computeBranchStatus("2020-01-01T00:00:00+08:00", false) == "stale")
+    @Assert(computeBranchStatus(pastStamp(), false) == "stale")
     // merged 优先于一切
-    @Assert(computeBranchStatus("2030-01-01T00:00:00+08:00", true) == "merged")
+    @Assert(computeBranchStatus(futureStamp(), true) == "merged")
     // 一天内的轻微偏差容忍（毫秒级、时区换算都可能造成），仍按「近期」处理
     @Assert(computeBranchStatus(nowIso(), false) != "unknown")
     // 不可解析的输入本来就是 unknown
@@ -327,12 +338,12 @@ func testFutureTimestampIsNotReportedAsActive(): Unit {
 
 @Test
 func testTimeAgoFlagsFutureTimestamps(): Unit {
-    let future = timeAgo("2030-01-01T00:00:00+08:00", "zh")
+    let future = timeAgo(futureStamp(), "zh")
     @Assert(future.contains("时间异常"))
     @Assert(!future.contains("刚刚"))
-    @Assert(timeAgo("2030-01-01T00:00:00+08:00", "en").contains("clock skew"))
+    @Assert(timeAgo(futureStamp(), "en").contains("clock skew"))
     // 正常值不受影响
-    @Assert(timeAgo("2020-01-01T00:00:00+08:00", "zh").contains("年前"))
+    @Assert(timeAgo(pastStamp(), "zh").contains("年前"))
     @Assert(timeAgo(nowIso(), "zh") == "刚刚")
     // 不可解析仍然是 "-"
     @Assert(timeAgo("bad-date", "zh") == "-")

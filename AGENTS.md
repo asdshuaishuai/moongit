@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 814 项测试（graph 82 / kernel 272 / flow 103 / util 105 / cli 135 / dendro 117）
-                    # Linux 上恰好 1 条环境性红（813/814），见不变量 148
+cjpm test           # 819 项测试（graph 82 / kernel 272 / flow 103 / util 110 / cli 135 / dendro 117）
+                    # Linux 上恰好 1 条环境性红（818/819），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -3167,8 +3167,9 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   不影响正确性（macOS 会按年龄清理 `/tmp`），但排查问题时 `/tmp` 里一堆同名目录
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
-- **Linux 上恰好 3 条环境性红用例**（夹具依赖 macOS / bash 的行为，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 790/793。明细与处置见不变量 148。
+- **Linux 上恰好 1 条环境性红用例**（夹具依赖 macOS 的 `chflags`，不是功能坏了）：
+  全量 `cjpm test --parallel 1` 的验收口径是 818/819。明细与处置见不变量 148。
+  （2027-01-01 另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
 - **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
   卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
   验收前不要并行跑两套；单独重跑即绿。预检本身的这个薄弱点记在 `docs/ROADMAP.md`。
@@ -3433,8 +3434,8 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **813/814、红的恰好是上面最后 1 条**（2026-12-30 实测；
-   此前是 797/800、恰好 3 条）——多一条、少一条都要查；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **818/819、红的恰好是上面最后 1 条**（2027-01-01 实测；
+   此前 813/814、797/800——数字随用例数变，红的始终只有这 1 条）——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
 3. 新写的用例不要依赖某平台才有的 shell 特性 / 命令；实在要依赖，在本表登记。
@@ -3949,3 +3950,36 @@ git 之上的扩展，不是改造 git）。生产代码里会改仓库的 git �
 ⇒ 有意不动（不是遗漏）：`commit` 无 paths 仍是 `add -A` 全量（agent 的 git_commit 依赖此语义）；
 `unstash` 仍是 `stash pop`（冲突时 git 自己不丢 stash）；密排的 CLI `--paths` 仍是逗号分隔
 （文件名含逗号无法经 CLI 单独勾选——现在会**明确失败**而不是静默漏掉；要支持得换传参形式，属扩展）。
+
+### 不变量 167 · 判据里的「未来 / 过去」一律相对今天取——写死的日期字面量是定时炸弹
+
+2027-01-01 全量基线 811/814：除已知的那条 Linux 环境红，另两条红**不在任何清单里**——
+`testMilestoneOverdue` / `testMilestoneProgressWithoutRepo` 把「未来日期」写死成 `"2027-01-01"`，
+到期当天 `daysToTarget == 0`，`@Assert(daysToTarget > 0)` 红。产品行为没错（到期当天不算逾期：
+`overdue = d < 0`），是判据自己带着日历在跑。同批排查出同款 8 处：`dashboard.cj` ×5、`cli_test.cj` ×1
+（断言恰好不依赖「未来」才没红），以及 `progress.cj` 两条写死 `"2030-01-01"` 的时钟异常判据——排在 2030-01-01 起爆。
+
+- **判据凡断言「未来 / 未逾期 / 时间异常」，日期必须相对今天**：`dateFromToday(n)`（`util/time.cj`，
+  本地日历日 ±n 天）。`epochDays` / `isLeapYear` 为此从 `kernel/milestones.cj` 搬到 util（util 是叶子），
+  并补上逆向 `epochDaysToDate`（Hinnant `civil_from_days`）；kernel 侧调用点不变。
+- 「过去」的字面量（`"2000-01-01"`）不会再翻，可以留；但同一条用例里混着写要逐条解释哪个无害，
+  所以断言过「未来」的用例体里**连过去也不写字面量**（`pastStamp()`）。
+- **搬家路上撞见的缺陷，显式改**：原 `epochDays` 公式在 y < 1970 时有三个负数分子，而仓颉整数除法向零截断
+  ⇒ 1853–1968 年的日期差一天（引擎实际用到的日期全在 1970 后，从没发作；是往返判据逐日扫出来的）。
+  改用 Hinnant 的 `days_from_civil`（`epochDaysToDate` 的精确逆），1970 起逐日不变由
+  `testEpochDaysMatchesLegacyFormulaSince1970` 钉住，原公式留作测试对照 `epochDaysLegacy`。
+- 判据：
+  - `testEpochDaysRoundTripsOverTwoCenturies`（1900–2100 逐日往返，含世纪平年）、
+    `testEpochDaysToDateKnownAnchors`（含 1970 年前的向下取整分支）、`testDateFromTodayOffsets`。
+  - 源码守卫 `testFutureAssertionsDoNotHardcodeCalendarDates`：扫全部源码的用例体，凡是含「断言未来」的形状
+    （`daysToTarget > 0` / `!x.overdue` / `"时间异常"` / `"clock skew"`）且出现**不早于今天**的
+    `"20xx-xx-xx"` 字面量（还得真是日历上的一天——`"2026-02-31"` 是故意写坏的，不算）即红。
+    这种缺陷「当下观察不到」（不变量 134），只能钉源码。前提：扫到的用例体 > 500，别让「一个都没扫到」冒充通过。
+  - 负控：把 `testMilestoneOverdue` 的未来日期改回 `"2027-01-01"` → 守卫真红。
+- 判据的判据也踩了一脚：抽用例体用的是花括号配平，而测试里满是 JSON 夹具字符串——串里的 `{` 会让配平
+  提前收尾。`flattenBracesInStrings` 先把**字符串字面量内**的花括号抹平（字节级，多字节字符原样拷贝；
+  `Rune(byte).toString()` 拼回去会把一个汉字变成三个字符）。
+
+⇒ 推广：**任何「相对现在」的断言（天数、倒计时、年龄、过期、时间异常）都不许配日历字面量**；
+夹具要的是「N 天后」这件事，不是「2027-01-01」这一天。写死的那一天一定会到。
+

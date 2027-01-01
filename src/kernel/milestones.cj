@@ -367,31 +367,8 @@ public func daysFromToday(dateStr: String): Int64 {
     return epochDays(dateStr) - epochDays(today)
 }
 
-/// 简化历法换算：YYYY-MM-DD → 自 1970-01-01 的天数
-func epochDays(dateStr: String): Int64 {
-    let y = Int64.parse(dateStr[0..4])
-    var m = Int64.parse(dateStr[5..7])
-    var d = Int64.parse(dateStr[8..10])
-    // 防御性 clamp：脏数据不砖死整个 list/dashboard。
-    // ⚠️ 现在它只是**兜底**了 —— 真正的闸门是 isIsoDate 的真实月长校验（#180）。
-    // 留着是因为 :330 记着的那次事故：脏日期曾经让**所有项目**的仪表盘整体崩掉。
-    if (m < 1) { m = 1 }
-    if (m > 12) { m = 12 }
-    if (d < 1) { d = 1 }
-    if (d > 31) { d = 31 }
-    // 累计各月天数（非闰年），闰年由 isLeap 修正
-    let cum = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-    var days = (y - 1970) * 365 + (y - 1969) / 4 - (y - 1901) / 100 + (y - 1601) / 400
-    days += cum[m - 1]
-    if (m > 2 && isLeapYear(y)) {
-        days += 1
-    }
-    return days + d - 1
-}
-
-func isLeapYear(y: Int64): Bool {
-    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
+// epochDays / isLeapYear 搬到了 util/time.cj（与逆向的 epochDaysToDate、相对今天的 dateFromToday
+// 住在一起；判据里的日期一律相对今天——不变量 167）。调用点不变。
 
 /// 计算里程碑的 git 感知进度。repoPath 为空或非 git 仓库时只做日期计算。
 public func milestoneProgress(m: Milestone, repoPath: String, defaultBranch: String): MilestoneProgress {
@@ -777,13 +754,13 @@ func testMilestoneOverdue(): Unit {
     let base = "/tmp/deepgit-mso-${nowMillis()}"
     ensureDir(base)
     enterTestHome(base)
-    // 过去日期 → 逾期
-    let (past, _) = addMilestone("p_od", "old", "", "2026-01-01", "")
+    // 过去日期 → 逾期。日期一律相对今天：这里曾写死 "2027-01-01" 当「未来」，到期当天即红（不变量 167）
+    let (past, _) = addMilestone("p_od", "old", "", dateFromToday(-30), "")
     let pp = milestoneProgress(past, "", "main")
     @Assert(pp.overdue)
     @Assert(pp.daysToTarget < 0)
     // 未来日期 → 未逾期
-    let (future, _) = addMilestone("p_od", "new", "", "2027-01-01", "")
+    let (future, _) = addMilestone("p_od", "new", "", dateFromToday(30), "")
     let fp = milestoneProgress(future, "", "main")
     @Assert(!fp.overdue)
     @Assert(fp.daysToTarget > 0)
@@ -796,7 +773,7 @@ func testMilestoneProgressWithoutRepo(): Unit {
     let base = "/tmp/deepgit-msnr-${nowMillis()}"
     ensureDir(base)
     enterTestHome(base)
-    let (m, _) = addMilestone("p_nr", "v3.0", "仅日期", "2027-01-01", "")
+    let (m, _) = addMilestone("p_nr", "v3.0", "仅日期", dateFromToday(30), "")
     // repoPath 为空：不做 tag 检测与提交统计，但日期计算仍有效
     let prog = milestoneProgress(m, "", "")
     @Assert(!prog.tagReached)
