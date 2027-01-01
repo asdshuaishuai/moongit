@@ -231,8 +231,8 @@ let HOOK_KINDS: Array<String> = ["post-commit", "post-merge"]
 // validateValueFlags 据此要求每个带值 flag 必须真的带值。
 // ⚠️ 维护要求：本清单必须与 `flagValue("…")` 的调用点保持一致。
 // 新增任何 `flagValue(x, "--foo")` 时必须同步加到此处，否则 --foo 的值会被 resolveTargets
-// 当成项目名（表现为「未找到项目：<flag 的值>」；若该值恰好是某项目名的子串，
-// 还会被 findProjectIn 的子串兜底静默解析成另一个项目），且缺值不会被拦下。
+// 当成项目名（表现为「未找到项目：<flag 的值>」；若该值恰好是某项目名的 ≥2 字符子串且唯一命中，
+// 还会被 findProjectIn 的名称子串那一级解析成那个项目——路径子串 2027-01-01 起已拆掉），且缺值不会被拦下。
 let VALUE_FLAGS: Array<String> = [
     "--name", "--depth", "--docs", "--scope", "--branch",
     "--source", "--tag", "--date", "--desc", "--out", "--message", "--budget",

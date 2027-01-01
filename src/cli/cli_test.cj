@@ -58,7 +58,7 @@ func testValueFlagsValueIsNeverTreatedAsProject(): Unit {
     // 曾经的缺陷：--note / --limit / --dir 不在 VALUE_FLAGS 里，于是
     //   cambium update p --note "shipped v2"  → 未找到项目：shipped v2
     //   cambium journal p --limit 5            → 未找到项目：5
-    // 且 findProjectIn 走子串兜底，值若是某项目名的子串还会静默命中错误项目。
+    // 且 findProjectIn 有名称子串那一级，值若是某项目名的 ≥2 字符子串且唯一还会命中那个项目（路径子串已拆掉）。
     //
     // 这个测试按行为断言，而不是抄 VALUE_FLAGS 自身 —— 抄写式断言发现不了清单缺项。
     // 新增任何 `flagValue(x, "--foo")` 时，必须把 --foo 同时加进 cases 和 VALUE_FLAGS。
@@ -1847,6 +1847,52 @@ func testRemoveMustActuallyRemoveEveryNamedProject(): Unit {
     let left = loadRegistry().projects
     @Assert(left.size == 1)
     @Assert(left[0].name == "p3")
+
+    exitTestHome()
+    removePathIfExists(testHome)
+    removePathIfExists(base)
+}
+
+/// 歧义引用上的 `remove` 必须一个都不注销。收紧前 `cambium remove vtes` 在 vtest / vtest2 并存时
+/// 静默注销 vtest（弱引用「第一个命中即返回」）——破坏性操作落到用户没点名的项目上。
+/// 断言注册表的真实状态与退出码：USAGE(2)，两个项目原样都在。
+@Test
+func testRemoveWithAmbiguousRefRemovesNothing(): Unit {
+    let base = "/tmp/deepgit-amb-${nowMillis()}"
+    let testHome = base + "-home"
+    ensureDir(testHome)
+    enterTestHome(testHome)
+    ensureDir(deepgitHome())
+    for (n in ["vtest", "vtest2"]) {
+        let d = "${base}/${n}"
+        ensureDir(d)
+        let (_, ok) = addProject(d, n, ArrayList<String>(), d)
+        @Assert(ok)
+    }
+    @Assert(loadRegistry().projects.size == 2)
+
+    var rc = 0
+    var threw = false
+    try {
+        rc = cmdRemove(ArrayList<String>(["vtes"]), CliContext(ArrayList<String>(["remove"])))
+    } catch (e: DgError) {
+        threw = true
+        rc = e.exitCode
+        @Assert(e.code == "USAGE")
+        // 报错要列出全部候选（两个名字都在），用户才知道补哪几个字符
+        @Assert(e.msgText.contains("vtest") && e.msgText.contains("vtest2"))
+    }
+    // 歧义引用必须报错，不能返回 0
+    @Assert(threw)
+    @Assert(rc == 2)
+    let left = loadRegistry().projects
+    // 歧义引用上 remove 一个都不能注销
+    @Assert(left.size == 2)
+
+    // 写全名照旧精确命中：只注销点名的那个
+    @Assert(cmdRemove(ArrayList<String>(["vtest2"]), CliContext(ArrayList<String>(["remove"]))) == 0)
+    @Assert(loadRegistry().projects.size == 1)
+    @Assert(loadRegistry().projects[0].name == "vtest")
 
     exitTestHome()
     removePathIfExists(testHome)
@@ -5283,9 +5329,9 @@ func velocityFixtureProject(base: String, name: String): ProjectEntry {
     return p
 }
 
-/// 挑一个不会被子串匹配命中的 --weeks 值：`findProjectIn` 最后一级是「项目名或路径包含该串就算命中」，
-/// 夹具路径里带着时间戳——用 `4` 当值，漏登记 VALUE_FLAGS 时 `4` 会被解析到某个路径里恰好含 4 的项目，
-/// 命令照样成功，负控就红不了（实测）。两位数 10..52 里总有一个不在那串数字里。
+/// 挑一个不会被子串匹配命中的 --weeks 值：`findProjectIn` 最后一级是「项目名包含该串（≥2 字符）且唯一就算命中」
+/// （路径子串那一级 2027-01-01 起已拆掉——当时用 `4` 当值，漏登记 VALUE_FLAGS 时 `4` 被解析到某个路径里
+/// 恰好含 4 的项目，命令照样成功，负控红不了，实测）。项目名里带着夹具的时间戳：两位数 10..52 里总有一个不在其中。
 func opaqueWeeksValue(base: String): Int64 {
     let lower = base.toAsciiLower()
     for (w in 10..53) {

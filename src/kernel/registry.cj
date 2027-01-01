@@ -226,6 +226,37 @@ public func findProject(ref: String): Option<ProjectEntry> {
     return findProjectIn(reg, ref)
 }
 
+/// 弱引用（上级目录 / 末级目录名 / 大小写不敏感 / 名称子串）的唯一命中：
+/// 0 个 → None（交给下一级）；1 个 → 它；**多个 → 歧义报错，列出候选**。
+///
+/// 为什么不返回第一个：命中多个说明这个引用本身说不清是哪个项目，而 `update` / `deep` / `remove --purge` /
+/// `milestone add` 落到第一个上就是**对不相干的项目写**。2027-01-01 收紧前这里全是「第一个命中即返回」：
+/// `cambium remove vtes` 在 vtest / vtest2 并存时静默注销 vtest；cwd 是个装了几个仓库的目录时，
+/// `graph symbol <名>` 对其中第一个仓库出图；漏登记的 flag 值（如 `--weeks 4`）靠路径子串命中某个路径里带 4 的项目。
+/// 同族纪律见缺陷 #29：语义不明的引用不许被解释成「某个更大的范围」。
+func uniqueRefHit(ref: String, hits: ArrayList<ProjectEntry>): Option<ProjectEntry> {
+    if (hits.size == 0) {
+        return None
+    }
+    if (hits.size == 1) {
+        return Some(hits[0])
+    }
+    let names = ArrayList<String>()
+    for (p in hits) {
+        names.add("${p.name}（${p.id}，${p.path}）")
+    }
+    throw DgError.usage(
+        "项目引用「${ref}」匹配 ${hits.size} 个项目：${joinStrings(names, "；")}" +
+        "——请写全名、id 或完整路径（`cambium list` 查看）"
+    )
+}
+
+/// 名称子串至少这么长才算一次引用：单字符子串几乎必然是漏登记的 flag 值或手滑，
+/// 不是谁会用的缩写（`cambium update v`）。
+let REF_SUBSTRING_MIN: Int64 = 2
+
+/// 按 id / 名称 / 路径查找。精确引用（id、全名、精确路径）照旧；之后的弱引用**必须唯一命中**，
+/// 多个命中是歧义（USAGE，退出码 2），由 [uniqueRefHit] 报错列出候选。
 public func findProjectIn(reg: Registry, ref: String): Option<ProjectEntry> {
     if (ref.isEmpty()) {
         return None
@@ -242,34 +273,71 @@ public func findProjectIn(reg: Registry, ref: String): Option<ProjectEntry> {
     }
     // 「这里」的引用（当前/父目录简写）必须如实未找到。normalizePath 是纯词法的：
     // "." 归一化成空串，于是「精确路径」阶段永远匹配不到 cwd，而
-    // 空串 + "/" 让**前缀阶段命中每一个项目**（返回第一个注册项目）、
-    // 子串阶段亦然（几乎所有路径都 contains(".")）。实测 `git commit .`
-    // 在未注册目录会静默对另一个不相干的已注册项目执行写操作（跨项目写入）。
+    // 空串 + "/" 让**前缀阶段命中每一个项目**（返回第一个注册项目）。
+    // 实测 `git commit .` 在未注册目录会静默对另一个不相干的已注册项目执行写操作（跨项目写入）。
     // 同族纪律见缺陷 #29：语义不明的引用不许被解释成「某个更大的范围」。
     if (ref == "." || ref == "./" || ref == ".." || ref == "../") {
         return None
     }
     let abs = resolveMacSymlink(normalizePath(expandHome(ref)))
+    // 相对路径再按当前目录解析一次：`cambium update repos/dup`（从 cwd 出发）原来靠路径子串兜底命中，
+    // 子串那一级拆掉后由这里接住——而且只在它恰好是一个已注册项目的路径时命中，不是「路径里含这段」。
+    var fromCwd = abs
+    try {
+        fromCwd = resolveMacSymlink(resolvePath(ref, getWorkingDirectory().toString()))
+    } catch (e: Exception) {
+        fromCwd = abs   // 拿不到 cwd 就只按原样比，不多猜
+    }
     for (p in reg.projects) {
-        if (samePath(p.path, abs)) {
+        if (samePath(p.path, abs) || samePath(p.path, fromCwd)) {
             return Some(p)
         }
     }
+    // 弱引用四级，由强到弱。**路径子串那一级整个拆掉**：路径里什么都可能有（时间戳、版本号、家目录名），
+    // 「路径包含这段」和「用户指的是它」之间没有关系——NC-C5 实测 `4` 命中夹具路径里的时间戳。
+    let under = ArrayList<ProjectEntry>()
     for (p in reg.projects) {
         if (resolveMacSymlink(normalizePath(p.path)).startsWith(abs + "/")) {
-            return Some(p)
+            under.add(p)
         }
     }
+    let ancestor = uniqueRefHit(ref, under)
+    if (ancestor.isSome()) {
+        return ancestor
+    }
+    let named = ArrayList<ProjectEntry>()
     for (p in reg.projects) {
         if (basename(p.path) == ref) {
-            return Some(p)
+            named.add(p)
         }
     }
+    let byBase = uniqueRefHit(ref, named)
+    if (byBase.isSome()) {
+        return byBase
+    }
     let lower = ref.toAsciiLower()
+    let cased = ArrayList<ProjectEntry>()
     for (p in reg.projects) {
-        if (p.name.toAsciiLower().contains(lower) || p.path.toAsciiLower().contains(lower)) {
-            return Some(p)
+        if (p.name.toAsciiLower() == lower) {
+            cased.add(p)
         }
+    }
+    let byCase = uniqueRefHit(ref, cased)
+    if (byCase.isSome()) {
+        return byCase
+    }
+    if (count(ref) < REF_SUBSTRING_MIN) {
+        return None
+    }
+    let fuzzy = ArrayList<ProjectEntry>()
+    for (p in reg.projects) {
+        if (p.name.toAsciiLower().contains(lower)) {
+            fuzzy.add(p)
+        }
+    }
+    let bySubstring = uniqueRefHit(ref, fuzzy)
+    if (bySubstring.isSome()) {
+        return bySubstring
     }
     return None
 }
@@ -353,6 +421,67 @@ func testDotRefNeverFallsThroughToSubstringMatch(): Unit {
     @Assert(findProjectIn(reg, "./").isNone())
     @Assert(findProjectIn(reg, "..").isNone())
     @Assert(findProjectIn(reg, "../").isNone())
+}
+
+/// 断言 [ref] 是歧义引用：必须抛 USAGE（退出码 2），报错里写明命中 [n] 个——而不是悄悄返回第一个。
+func expectAmbiguousRef(reg: Registry, ref: String, n: Int64): Unit {
+    var code = ""
+    try {
+        let _ = findProjectIn(reg, ref)
+    } catch (e: DgError) {
+        code = e.code
+        @Assert(e.exitCode == 2)
+        @Assert(e.msgText.contains("匹配 ${n} 个项目"))
+    }
+    @Assert(code == "USAGE")
+}
+
+/// 收紧前，弱引用全是「第一个命中即返回」：`vtes` 在 vtest / vtest2 并存时落到 vtest 上，
+/// `cambium remove vtes` 就静默注销了 vtest。现在弱引用必须唯一命中，多个命中是歧义。
+@Test
+func testWeakRefsMustResolveUniquelyNotFirstMatched(): Unit {
+    let reg = Registry()
+    reg.projects.add(ProjectEntry("p_1", "vtest", "/r/vtest", "git", "", nowIso(), ArrayList<String>(), false))
+    reg.projects.add(ProjectEntry("p_2", "vtest2", "/r/vtest2", "git", "", nowIso(), ArrayList<String>(), false))
+    reg.projects.add(ProjectEntry("p_3", "gameflow", "/r/2026-12-31/gameflow", "git", "", nowIso(), ArrayList<String>(), false))
+    // 精确引用（全名 / id / 精确路径）不受影响
+    @Assert(findProjectIn(reg, "vtest").getOrThrow().id == "p_1")
+    @Assert(findProjectIn(reg, "p_2").getOrThrow().id == "p_2")
+    @Assert(findProjectIn(reg, "/r/vtest2").getOrThrow().id == "p_2")
+    // 唯一命中的弱引用照旧可用：大小写不敏感的全名、名称子串
+    @Assert(findProjectIn(reg, "GAMEFLOW").getOrThrow().id == "p_3")
+    @Assert(findProjectIn(reg, "Game").getOrThrow().id == "p_3")
+    // 歧义子串：不猜第一个
+    expectAmbiguousRef(reg, "vtes", 2)
+    expectAmbiguousRef(reg, "VT", 2)
+    // 路径子串不再算命中：夹具路径里的时间戳、任何路径片段都解析不到项目
+    @Assert(findProjectIn(reg, "2026-12-31").isNone())
+    @Assert(findProjectIn(reg, "/r/2026").isNone())
+    // 单字符子串不算引用（唯一命中也不算）：几乎必然是漏登记的 flag 值或手滑
+    @Assert(findProjectIn(reg, "g").isNone())
+    @Assert(findProjectIn(reg, "nope-xyz").isNone())
+}
+
+/// 上级目录与末级目录名同样是弱引用：一个目录下几个仓库、几处同名目录，都说不清是哪个。
+@Test
+func testAncestorAndBasenameRefsMustBeUnique(): Unit {
+    let reg = Registry()
+    reg.projects.add(ProjectEntry("p_1", "frontend", "/a/web", "git", "", nowIso(), ArrayList<String>(), false))
+    // 唯一的上级目录引用照旧（`cambium status /a`）
+    @Assert(findProjectIn(reg, "/a").getOrThrow().id == "p_1")
+    reg.projects.add(ProjectEntry("p_2", "backend", "/a/api", "git", "", nowIso(), ArrayList<String>(), false))
+    // 两个项目都在 /a 下：/a 说不清是哪个。修前返回第一个（frontend）
+    expectAmbiguousRef(reg, "/a", 2)
+    // 末级目录名撞车：/a/web 与 /b/web
+    reg.projects.add(ProjectEntry("p_3", "portal", "/b/web", "git", "", nowIso(), ArrayList<String>(), false))
+    expectAmbiguousRef(reg, "web", 2)
+    // 全名与精确路径仍唯一
+    @Assert(findProjectIn(reg, "portal").getOrThrow().id == "p_3")
+    @Assert(findProjectIn(reg, "/b/web").getOrThrow().id == "p_3")
+    // 大小写不敏感的全名撞车（alpha 与 ALPHA 两个项目）
+    reg.projects.add(ProjectEntry("p_4", "alpha", "/c/alpha", "git", "", nowIso(), ArrayList<String>(), false))
+    reg.projects.add(ProjectEntry("p_5", "ALPHA", "/d/alpha2", "git", "", nowIso(), ArrayList<String>(), false))
+    expectAmbiguousRef(reg, "Alpha", 2)
 }
 
 @Test
