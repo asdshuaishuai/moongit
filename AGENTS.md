@@ -4098,6 +4098,7 @@ cwd 推断都经它——这是项目引用唯一的解析点。
 - **单字符子串不算引用**：几乎必然是漏登记的值或手滑；`cambium update v` 不是谁会用的缩写。
 - **相对路径按 cwd 解析一次**（④）：`cambium update repos/dup` 原来靠路径子串兜底，拆掉后由它接住——
   而且只在恰好是一个已注册项目的路径时命中。拿不到 cwd 就只按原样比，不多猜。
+  末尾斜杠是同一个引用（`status gameflow/`——真 store 上冒烟时抓到：拆掉子串后它解析不到，补一条归一化，判据钉住）。
 - **为什么不允许第一个命中**：`vtest` / `vtest2` 并存时 `remove vtes` 静默注销 vtest；cwd 是装了几个仓库的目录时
   `graph symbol <名>` 对其中第一个仓库出图；MCP 里 agent 猜的名字落到第一个含它的项目。读命令只是看错对象，
   `update` / `deep` / `remove --purge` / `milestone add` 是**写错对象**。同族纪律：缺陷 #29（语义不明的引用不许被
@@ -4107,8 +4108,8 @@ cwd 推断都经它——这是项目引用唯一的解析点。
 - 判据：`testWeakRefsMustResolveUniquelyNotFirstMatched`（精确引用不受影响、唯一弱引用照旧、歧义子串 USAGE、
   路径片段解析不到、单字符不算）、`testAncestorAndBasenameRefsMustBeUnique`（上级目录 / 末级目录名 / 大小写撞车）、
   `testRemoveWithAmbiguousRefRemovesNothing`（行为级：`remove vtes` 一个都不注销、rc=2、报错列出两个候选；全名照旧精确）。
-  负控三处真红：`uniqueRefHit` 改回第一个命中 → 三条全红（remove 那条的表现就是原缺陷：返回 0）；路径子串加回去 → 红；
-  最短长度拆掉 → 红。
+  负控四处真红：`uniqueRefHit` 改回第一个命中 → 三条全红（remove 那条的表现就是原缺陷：返回 0）；路径子串加回去 → 红；
+  最短长度拆掉 → 红；末尾斜杠归一化拆掉 → 红（`vtest/` 解析不到）。
 - 仓颉顺手记：`count(str)` 是自由函数（`str.count` / `str.count()` 都不对）；`@Assert` 不带消息参数（带了编译不过）；
   `getCwd` 是 cli 包的本地函数，kernel 里用 `std.fs` 的 `getWorkingDirectory()`。
 

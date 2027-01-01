@@ -257,10 +257,12 @@ let REF_SUBSTRING_MIN: Int64 = 2
 
 /// 按 id / 名称 / 路径查找。精确引用（id、全名、精确路径）照旧；之后的弱引用**必须唯一命中**，
 /// 多个命中是歧义（USAGE，退出码 2），由 [uniqueRefHit] 报错列出候选。
-public func findProjectIn(reg: Registry, ref: String): Option<ProjectEntry> {
-    if (ref.isEmpty()) {
+public func findProjectIn(reg: Registry, ref0: String): Option<ProjectEntry> {
+    if (ref0.isEmpty()) {
         return None
     }
+    // 末尾斜杠是「目录」的自然写法（`cambium status gameflow/`），与不带斜杠是同一个引用
+    let ref = if (ref0.endsWith("/") && ref0.size > 1) { ref0[..ref0.size - 1] } else { ref0 }
     for (p in reg.projects) {
         if (p.id == ref) {
             return Some(p)
@@ -444,8 +446,9 @@ func testWeakRefsMustResolveUniquelyNotFirstMatched(): Unit {
     reg.projects.add(ProjectEntry("p_1", "vtest", "/r/vtest", "git", "", nowIso(), ArrayList<String>(), false))
     reg.projects.add(ProjectEntry("p_2", "vtest2", "/r/vtest2", "git", "", nowIso(), ArrayList<String>(), false))
     reg.projects.add(ProjectEntry("p_3", "gameflow", "/r/2026-12-31/gameflow", "git", "", nowIso(), ArrayList<String>(), false))
-    // 精确引用（全名 / id / 精确路径）不受影响
+    // 精确引用（全名 / id / 精确路径）不受影响；末尾斜杠是同一个引用
     @Assert(findProjectIn(reg, "vtest").getOrThrow().id == "p_1")
+    @Assert(findProjectIn(reg, "vtest/").getOrThrow().id == "p_1")
     @Assert(findProjectIn(reg, "p_2").getOrThrow().id == "p_2")
     @Assert(findProjectIn(reg, "/r/vtest2").getOrThrow().id == "p_2")
     // 唯一命中的弱引用照旧可用：大小写不敏感的全名、名称子串
