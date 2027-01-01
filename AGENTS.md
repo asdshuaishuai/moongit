@@ -45,8 +45,8 @@ cd engine
 cjpm build          # 构建 → target/release/bin/main
                     # post-build 同时构建 OCR sidecar（需 Go 1.26.11 + 已初始化 submodule；
                     # 只改仓颉代码、暂时不想等 sidecar 时可加 --skip-script，但发行前必须完整构建）
-cjpm test           # 819 项测试（graph 82 / kernel 272 / flow 103 / util 110 / cli 135 / dendro 117）
-                    # Linux 上恰好 1 条环境性红（818/819），见不变量 148
+cjpm test           # 821 项测试（graph 82 / kernel 272 / flow 103 / util 112 / cli 135 / dendro 117）
+                    # Linux 上恰好 1 条环境性红（820/821），见不变量 148
                       # ⚠️ 必须带 DEEPGIT_HOME，见下方红线
 cjpm build -i       # 增量构建（改单文件时更快）
 ```
@@ -249,7 +249,9 @@ delegate 模式的薄适配，**不重实现**文件筛选/规则解析，也**�
   `Invalid utf8 byte sequence`。**任何外部来源的字符串截断都用 `safeSlice(s, n)` / `truncateChars`**
   （`util/text.cj`）。这个 bug 只在真实中文项目上暴露，测试数据不易发现。
 - **读外部数据用 `fromUtf8Lossy(bytes)`**（`util/text.cj`），不要用 `String.fromUtf8` ——
-  提交信息/文件可能是 GBK 等非 UTF-8 编码（deepOffice 的 git 历史就是）。
+  提交信息/文件可能是 GBK 等非 UTF-8 编码（deepOffice 的 git 历史就是）。它内部先试严格的
+  `String.fromUtf8`（合法输入一次成型，约快 100 倍），抛了才走逐码点替换（不变量 168）；
+  读取路径上直接调 `String.fromUtf8` 等于把一条 GBK 提交信息变成整条命令异常。
 - **`for-each-ref` 的字段分隔用 `%1f`**（会被展开为 0x1f）；
   `git log` 的 `--format` 里则必须写 `%x1f`。两者行为不同，已验证。
 - **`std.unittest` 不是自动导入**：新增含 `@Test` 的文件必须在 import 区加
@@ -3168,7 +3170,7 @@ version 字段没法引用代码常量 ⇒ 由**测试**钉死两处同值（改
   会干扰判断。要根治：给测试基类加 `defer` 清理，或统一走一个 `withSandbox` 辅助函数。
   临时清法：`mavis-trash -- /tmp/dg_<前缀>_<某次时间戳前缀>`（逐个传，批量会报假失败）。
 - **Linux 上恰好 1 条环境性红用例**（夹具依赖 macOS 的 `chflags`，不是功能坏了）：
-  全量 `cjpm test --parallel 1` 的验收口径是 818/819。明细与处置见不变量 148。
+  全量 `cjpm test --parallel 1` 的验收口径是 820/821。明细与处置见不变量 148。
   （2027-01-01 另修掉两条**到期即红**的日期炸弹——那不是环境红，是不变量 167 那类判据缺陷。）
 - **高负载下会多一条假红**：两套全量测试并行时 `testVolumeCacheIsSafeUnderConcurrentAccess` 会红——
   卷可达性预检靠起 `stat` 进程、预算 1.2 秒，机器被占满时超时被当成「不可达」。
@@ -3434,7 +3436,7 @@ FFI 标记）来封杀 foreign 导入。阶段一的成员级夹具用了注解 
 红的都是**夹具造不出前提**，不是功能坏了——引擎的超时路径另有用例且是绿的
 （`testExecCaptureTimeoutActuallyTimesOut` 等）。
 ⇒ 判据：
-1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **818/819、红的恰好是上面最后 1 条**（2027-01-01 实测；
+1. 本机全量 `cjpm test --parallel 1` 的验收口径是 **820/821、红的恰好是上面最后 1 条**（2027-01-01 实测；
    此前 813/814、797/800——数字随用例数变，红的始终只有这 1 条）——多一条、少一条都要查；
 2. 要在 Linux 上变绿，正规修法是改**夹具**（`/bin/sh` 换成 `bash`、不可写手段换成 `chattr +i` 或目录权限），
    不是改断言；动夹具前先在 macOS 上确认它还绿；
@@ -3983,3 +3985,29 @@ git 之上的扩展，不是改造 git）。生产代码里会改仓库的 git �
 ⇒ 推广：**任何「相对现在」的断言（天数、倒计时、年龄、过期、时间异常）都不许配日历字面量**；
 夹具要的是「N 天后」这件事，不是「2027-01-01」这一天。写死的那一天一定会到。
 
+### 不变量 168 · `fromUtf8Lossy` 先试严格构造、失败才逐码点替换——合法输入不走慢路径
+
+ROADMAP I.17。旧实现对**每个码点**都 `StringBuilder.append(Rune(cp).toString())`：本机 5MB 实测 0.9–2.2 秒，
+而 `render index` 每次至少解码两个这么大的文件（payload + 旧产物的复用判定），`render arch` 的 arch.json
+要解三遍——打开图谱页的大头是解码，不是图谱本身。
+
+- 实测（仓颉 1.0.5）：`String.fromUtf8` 是**严格**的——overlong / 代理区 / 越界 / 截断 / 孤立续字节
+  14 组全抛异常。所以「没抛」⇔ 合法 UTF-8 ⇔ 逐码点路径会产出同一串。⇒ 实现只有三行：
+  `try { String.fromUtf8(bytes) } catch { fromUtf8LossySlow(bytes) }`。合法输入一次成型（5MB：7–31ms），
+  非法输入逐字节不变。**没有**另写一个校验器：那要再扫一遍，且校验器的口径又成了第二份真相。
+- 逐码点实现保留为 `fromUtf8LossySlow`（包内可见，不 public）：它是回落路径，也是差分判据的对照。
+- 判据：
+  - `testFromUtf8LossyMatchesPerRuneReference`：边界码点 ×18 + 每类非法序列 ×23（各带「夹在合法字符中间」的变体）
+    + 三种字节分布的伪随机串 ×1200，新 ≡ 对照；末尾计数断言钉住「样本里两条路径都走到了」。
+  - `testFromUtf8LossyFastPathIsFarFasterThanPerRuneDecoding`：2MB，各取 3 次最小值，快路径 ≤ 慢路径 1/5
+    （实测约 1/100；比值判据对机器负载不敏感——两条路径同进程同负载）。
+  - 真命令（gameflow，18MB payload，隔离的 `DEEPGIT_HOME`，新旧二进制交替跑）：`render index` 复用路径
+    7.8–8.3s → 3.8–3.9s，跑完新再回头跑旧仍是 7.8–8.1s；`render arch` 1.1–1.4s → 0.77–0.92s；
+    `--force` 全新生成的 18.6MB 产物 **md5 一致**（aed64644…）。
+  - 负控：摘掉快速路径 → 性能判据红；快速路径丢末字节 → 差分红。
+- 已知代价：非法输入要付一次异常再走慢路径（GBK 提交信息混在 1MB 的 git log 里就是一次异常 + 一遍慢路径）。
+  非法输入是少数，合法输入省下的远多于此；不为此再加一趟预校验。
+- 下半场（没做）：剩下的 3.8s 是 18MB JSON 的解析与后续装配，不是解码——记在 `docs/ROADMAP.md` I.17。
+
+⇒ 推广：**给「正确但慢」的实现加快速路径时，把原实现留作差分对照**，而不是删掉再靠旧判据兜底——
+旧判据只钉得到它当初想到的样本，差分钉得到全部样本。

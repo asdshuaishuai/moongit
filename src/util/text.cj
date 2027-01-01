@@ -2,6 +2,7 @@
 package cambium.util
 
 import std.collection.*
+import std.time.*
 import std.unittest.*
 import std.unittest.testmacro.*
 
@@ -345,7 +346,27 @@ func testApproxTokens(): Unit {
 
 /// 宽松 UTF-8 解码：非法字节序列替换为 U+FFFD，绝不抛异常。
 /// 外部命令输出与用户文件都不可保证是合法 UTF-8，读取路径必须用它。
+///
+/// 快速路径（ROADMAP I.17）：先试标准库的 `String.fromUtf8`。实测（仓颉 1.0.5）它是**严格**的——
+/// overlong / 代理区 / 越界 / 截断 / 孤立续字节一律抛异常（`Invalid unicode scalar value` /
+/// `Invalid utf8 byte sequence`），所以「没抛」⇔ 字节串是合法 UTF-8 ⇔ 逐码点路径会原样产出同一串，
+/// 合法输入（payload、git 输出的绝大多数）一次成型：5MB 实测 7–31ms，逐码点路径 0.9–2.2s。
+/// 每次 `render index` 至少解码两个这么大的文件（payload + 旧产物的复用判定），架构图那条路
+/// arch.json 要解三遍——以前光解码就占了大头。
+/// 抛了就回落到逐码点路径：非法输入的行为逐字节不变。`fromUtf8LossySlow` 为此保留成对照实现，
+/// 差分判据 `testFromUtf8LossyMatchesPerRuneReference` 钉两边恒等——哪天工具链把 `fromUtf8`
+/// 放宽了（比如收 overlong），差分判据会先红，而不是让「宽松路径洗白了非法序列」悄悄上线。
 public func fromUtf8Lossy(bytes: Array<UInt8>): String {
+    try {
+        return String.fromUtf8(bytes)
+    } catch (e: Exception) {
+        return fromUtf8LossySlow(bytes)
+    }
+}
+
+/// `fromUtf8Lossy` 的逐码点实现：快速路径抛异常时的回落，也是差分判据的对照。
+/// 不再直接从读取路径调用（那些地方调 `fromUtf8Lossy`）。
+func fromUtf8LossySlow(bytes: Array<UInt8>): String {
     let sb = StringBuilder()
     var i: Int64 = 0
     while (i < bytes.size) {
@@ -468,6 +489,125 @@ func testFromUtf8LossyInvalid(): Unit {
     // GBK 中文（常见于中文提交信息）
     let gbk: Array<UInt8> = [0xc4u8, 0xe3u8, 0xbau8, 0xc3u8]
     @Assert(fromUtf8Lossy(gbk).size > 0)
+}
+
+/// 快速路径与逐码点对照实现必须恒等——对**任意**字节串，不只是挑出来的样本。
+/// 三组输入：边界码点（每个 UTF-8 长度两端）、每类非法序列（对照 json.cj L13 那张表）、
+/// 定长伪随机字节串（三种字节分布各几百条，长度 0–64）。
+/// 末尾两条计数断言防「空转」：样本里既要有走快速路径的、也要有走逐码点路径的，
+/// 否则任何一边没被比到也全绿。
+@Test
+func testFromUtf8LossyMatchesPerRuneReference(): Unit {
+    let cases = ArrayList<Array<UInt8>>()
+    // ① 边界码点：1 / 2 / 3 / 4 字节各自的上下界、代理区两侧、码点空间两端
+    let cps: Array<UInt32> = [
+        0x0u32, 0x1u32, 0x7fu32, 0x80u32, 0xffu32, 0x100u32, 0x7ffu32,
+        0x800u32, 0xd7ffu32, 0xe000u32, 0xffffu32, 0x10000u32, 0x10001u32,
+        0x10fffeu32, 0x10ffffu32, 0x4e2du32, 0x1f600u32
+    ]
+    for (cp in cps) {
+        cases.add(Rune(cp).toString().toArray())
+    }
+    // 把边界码点连成一串：解码器在长度切换处最容易错位
+    let joined = StringBuilder()
+    for (cp in cps) {
+        joined.append(Rune(cp).toString())
+    }
+    cases.add(joined.toString().toArray())
+    // ② 每类非法序列，各带一个「夹在合法字符中间」的变体（错位恢复要看它）
+    let invalid: Array<Array<UInt8>> = [
+        [0x80u8], [0xbfu8], [0xc0u8, 0x80u8], [0xc1u8, 0xbfu8],
+        [0xe0u8, 0x80u8, 0x80u8], [0xe0u8, 0x9fu8, 0xbfu8],
+        [0xf0u8, 0x80u8, 0x80u8, 0x80u8], [0xf0u8, 0x8fu8, 0xbfu8, 0xbfu8],
+        [0xedu8, 0xa0u8, 0x80u8], [0xedu8, 0xbfu8, 0xbfu8],
+        [0xf4u8, 0x90u8, 0x80u8, 0x80u8], [0xf5u8, 0x80u8, 0x80u8, 0x80u8],
+        [0xf8u8, 0x80u8, 0x80u8, 0x80u8], [0xffu8], [0xfeu8],
+        [0xc3u8], [0xe4u8, 0xb8u8], [0xf0u8, 0x9fu8, 0x98u8],
+        [0xe4u8, 0x41u8, 0xb8u8], [0xf0u8, 0x9fu8, 0x28u8, 0x80u8],
+        [0xf0u8, 0x9fu8, 0x98u8, 0xc0u8], [0xc4u8, 0xe3u8, 0xbau8, 0xc3u8]
+    ]
+    for (b in invalid) {
+        cases.add(b)
+        let wrapped = ArrayList<UInt8>()
+        wrapped.add(all: "a中".toArray())
+        wrapped.add(all: b)
+        wrapped.add(all: "z文".toArray())
+        cases.add(wrapped.toArray())
+    }
+    // ③ 伪随机（LCG，模 2^31，不溢出）：全字节域 / ASCII 为主 / 高位为主
+    let masks: Array<UInt8> = [0xffu8, 0x7fu8, 0xf0u8]
+    for (mask in masks) {
+        var seed: Int64 = 20260101
+        for (_ in 0..400) {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let n = (seed >> 7) % 65
+            let buf = ArrayList<UInt8>(n)
+            for (_ in 0..n) {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                var b = UInt8((seed >> 16) & 0xff)
+                if (mask == 0x7fu8) {
+                    b = b & 0x7fu8
+                } else if (mask == 0xf0u8) {
+                    // 高位为主：一半概率落进 C2–F4 前导区间，另一半全字节域
+                    if ((seed & 1) == 0) { b = 0xc2u8 + (b % 0x33u8) }
+                }
+                buf.add(b)
+            }
+            cases.add(buf.toArray())
+        }
+    }
+    var fastHits = 0
+    var slowHits = 0
+    for (b in cases) {
+        let want = fromUtf8LossySlow(b)
+        let got = fromUtf8Lossy(b)
+        @Assert(got == want)
+        let strict = try {
+            String.fromUtf8(b)
+            true
+        } catch (e: Exception) {
+            false
+        }
+        if (strict) {
+            fastHits += 1
+        } else {
+            slowHits += 1
+        }
+    }
+    @Assert(fastHits > 100)
+    @Assert(slowHits > 100)
+}
+
+/// I.17 的目的是速度：差分判据只钉「结果不变」，钉不住「快速路径被摘掉」。
+/// 比值判据对机器负载不敏感——两条路径同进程、同负载下计时，各取 3 次里的最小值；
+/// 实测比值约 100 倍（5MB：7–31ms 对 0.9–2.2s），阈值只取 5 倍。
+@Test
+func testFromUtf8LossyFastPathIsFarFasterThanPerRuneDecoding(): Unit {
+    let target = 2 * 1024 * 1024
+    let unit = "{\"id\":\"f:src/graph/extract.cj:123:name\",\"qual\":\"canopy.ui.中文符号\",\"kind\":\"func\"}\n".toArray()
+    let buf = ArrayList<UInt8>(target)
+    while (buf.size + unit.size <= target) {
+        buf.add(all: unit)
+    }
+    let payload = buf.toArray()
+    var slowBest = Int64.Max
+    var fastBest = Int64.Max
+    for (_ in 0..3) {
+        let s0 = MonoTime.now()
+        let viaSlow = fromUtf8LossySlow(payload)
+        let s1 = (MonoTime.now() - s0).toNanoseconds()
+        if (s1 < slowBest) {
+            slowBest = s1
+        }
+        let f0 = MonoTime.now()
+        let viaFast = fromUtf8Lossy(payload)
+        let f1 = (MonoTime.now() - f0).toNanoseconds()
+        if (f1 < fastBest) {
+            fastBest = f1
+        }
+        @Assert(viaFast == viaSlow)
+    }
+    @Assert(fastBest * 5 < slowBest)
 }
 
 // ------------------------------ String 扩展 ------------------------------
